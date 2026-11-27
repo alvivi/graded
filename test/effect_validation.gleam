@@ -36,6 +36,12 @@
 // once per target; and, each alone in a project of its own, a constant, an
 // alias and a dependency's function defined once per target.
 //
+// A function that printed something must fail `check … : []`. Producers
+// returning a function that prints must name it in their inferred `where
+// returns` clause and fail a false `check … where returns : []`. The
+// module-boundary project and a dependency's are read fresh and again over
+// the spec the first reading wrote, committed.
+//
 // A dependency is a negative control: with its committed summary stale
 // it prints while its consumer reads `[]`, the documented precondition failure;
 // regenerated, the consumer reads what it prints.
@@ -115,6 +121,9 @@ pub fn main() -> Nil {
     Cases("scaling", fn() { scaling_dimension_cases(root <> "/scaling") }),
     Cases("one-target", fn() { one_target_cases(graded, root <> "/one_target") }),
     Cases("dependency location", fn() { location_cases(root <> "/location") }),
+    Cases("result clauses", fn() {
+      result_clause_cases(graded, root <> "/results")
+    }),
     Control(fn() { stale_control(graded, root <> "/stale") }),
   ]
   let ran =
@@ -769,6 +778,18 @@ fn compare(
   cases: List(Case),
   observed: Dict(String, Set(String)),
 ) -> Outcome {
+  // A function that printed something refutes `check … : []`, which `check`
+  // must then fail with a cost violation, over the spec as it stands before
+  // `infer` writes it.
+  let refuted =
+    list.map(list.sort(dict.keys(observed), string.compare), string.append(
+      "app.",
+      _,
+    ))
+    |> passed_false_checks(graded, directory, _, " : []", "but declared []")
+    |> list.map(fn(function) {
+      target <> " " <> function <> ": a false `check … : []` passed"
+    })
   let answers = answers(graded, directory)
   let intervals =
     list.index_map(cases, fn(case_, index) {
@@ -800,7 +821,48 @@ fn compare(
       }
     })
   let printed = dict.size(dict.delete(observed, "main"))
-  Outcome(failures, printed, list.length(cases))
+  Outcome(list.append(failures, refuted), printed, list.length(cases))
+}
+
+// The functions among `functions` whose `check <function><claim>` line, one
+// the run refutes, `graded check` passes: it exits zero, or reports no finding
+// against the function that holds `finding`.
+fn passed_false_checks(
+  graded: String,
+  directory: String,
+  functions: List(String),
+  claim: String,
+  finding: String,
+) -> List(String) {
+  let lines = list.map(functions, fn(f) { "check " <> f <> claim <> "\n" })
+  let #(passed, findings) = checked(graded, directory, lines)
+  use function <- list.filter(functions)
+  passed
+  || !list.any(findings, fn(found) {
+    found.0 == function && string.contains(found.1, finding)
+  })
+}
+
+// `graded check` over the project's spec with `lines` added: whether it exited
+// zero, and each finding it printed beside its function. The spec is left as it
+// was.
+fn checked(
+  graded: String,
+  directory: String,
+  lines: List(String),
+) -> #(Bool, List(#(String, String))) {
+  let path = directory <> "/app.graded"
+  let spec = read(path)
+  write(path, spec <> "\n" <> string.concat(lines))
+  let #(passed, output) = command(graded, ["check", directory])
+  write(path, spec)
+  let findings =
+    list.filter_map(string.split(output, "\n"), fn(line) {
+      use #(file, rest) <- result.try(string.split_once(line, ": "))
+      use #(function, finding) <- result.map(string.split_once(rest, " "))
+      #(module_of_file(file) <> "." <> function, finding)
+    })
+  #(passed, findings)
 }
 
 fn labels(values: Set(String)) -> String {
@@ -1079,10 +1141,13 @@ export function hit(label) { console.log(\"HIT \" + label); }
 export function ignore(_value) { return undefined; }
 "
 
-// What graded answers for each case, from the spec `infer` writes.
+// What graded answers for each case, from the spec `infer` writes; where
+// `infer` fails, `main` answers that.
 fn answers(graded: String, directory: String) -> Dict(String, Set(String)) {
-  infer(graded, directory)
-  read(directory <> "/app.graded")
+  case infer(graded, directory) {
+    Ok(Nil) -> read(directory <> "/app.graded")
+    Error(_) -> "effects app.main : [infer failed]"
+  }
   |> string.split("\n")
   |> list.filter_map(fn(line) {
     use rest <- result.try(case line {
@@ -1238,8 +1303,130 @@ fn boundary_cases(graded: String, directory: String) -> Outcome {
         0,
         list.length(cases),
       )
-    Ok(observed) -> compare(graded, directory, "erlang", cases, observed)
+    Ok(observed) -> {
+      let fresh = compare(graded, directory, "erlang", cases, observed)
+      // Read again over the spec the first reading wrote, committed.
+      let committed =
+        compare(graded, directory, "erlang, spec committed", cases, observed)
+      Outcome(
+        ..fresh,
+        failures: list.append(fresh.failures, committed.failures),
+      )
+    }
   }
+}
+
+// The result-clause cases
+
+// Producers whose returned function prints when its caller runs it: a
+// reference, a closure and a capture. Each case's
+// false `check … : []` fails as every case's does; and each ground producer's
+// inferred `where returns` clause names what its function printed, while a
+// false `check … : [] where returns : []` over it fails.
+fn result_clause_cases(graded: String, directory: String) -> Outcome {
+  let cases = [
+    Case(
+      "a returned reference",
+      "make_1()()",
+      "pub fn make_1() -> fn() -> Nil {\n  leaf_1\n}\n\n",
+      "",
+    ),
+    Case(
+      "a returned closure",
+      "let f = make_2()\n  f()",
+      "pub fn make_2() -> fn() -> Nil {\n  fn() { leaf_2() }\n}\n\n",
+      "",
+    ),
+    Case(
+      "a returned capture",
+      "make_3()(3)",
+      "fn call_3(f: fn() -> Nil, _n: Int) -> Nil {\n  f()\n}\n\npub fn make_3() -> fn(Int) -> Nil {\n  call_3(leaf_3, _)\n}\n\n",
+      "",
+    ),
+  ]
+  write_project(directory, "erlang", cases)
+  case observed(directory, "erlang") {
+    Error(output) ->
+      Outcome(
+        ["result-clause project did not run:\n" <> output],
+        0,
+        list.length(cases),
+      )
+    Ok(observed) -> {
+      let outcome = compare(graded, directory, "erlang", cases, observed)
+      let spec = read(directory <> "/app.graded")
+      let producers =
+        list.map([1, 2, 3], fn(n) {
+          let suffix = int.to_string(n)
+          #("app.make_" <> suffix, "L" <> suffix)
+        })
+      // Each producer's function printed, and its clause names what.
+      let clauses =
+        list.filter_map(producers, fn(producer) {
+          let #(function, label) = producer
+          let clause = returns_clause(spec, function)
+          let case_ = "case_" <> string.drop_start(label, 1)
+          case
+            dict.has_key(observed, case_),
+            set.contains(clause, label) || set.contains(clause, "Unknown")
+          {
+            True, True -> Error(Nil)
+            printed, _ ->
+              Ok(
+                "erlang "
+                <> function
+                <> ": printed "
+                <> bool_text(printed)
+                <> ", its clause names "
+                <> labels(clause),
+              )
+          }
+        })
+      let checks =
+        list.map(producers, fn(producer) { producer.0 })
+        |> passed_false_checks(
+          graded,
+          directory,
+          _,
+          " : [] where returns : []",
+          "`where returns` clause declares []",
+        )
+        |> list.map(fn(function) {
+          "erlang "
+          <> function
+          <> ": a false `check … where returns : []` passed"
+        })
+      // Each producer's inferred line, written as a `check`, passes.
+      let controls =
+        list.filter_map(producers, fn(producer) {
+          use statement <- result.map(statement_for(spec, producer.0))
+          "check " <> string.drop_start(statement, 8) <> "\n"
+        })
+      let controls = case checked(graded, directory, controls) {
+        #(True, _) -> []
+        #(False, _) -> ["erlang: a producer's inferred line failed as a check"]
+      }
+      Outcome(
+        ..outcome,
+        failures: list.flatten([outcome.failures, clauses, checks, controls]),
+      )
+    }
+  }
+}
+
+// The labels the `where returns` clause of `function`'s inferred line names.
+fn returns_clause(spec: String, function: String) -> Set(String) {
+  statement_for(spec, function)
+  |> result.try(string.split_once(_, " where returns : "))
+  |> result.map(fn(pair) { stated_set(pair.1) })
+  |> result.unwrap(set.new())
+}
+
+// The `effects` statement a spec writes for `function`.
+fn statement_for(spec: String, function: String) -> Result(String, Nil) {
+  use statement <- list.find(statements(spec))
+  string.starts_with(statement, "effects " <> function <> " ")
+  || string.starts_with(statement, "effects " <> function <> "(")
 }
 
 // The two-target cases
@@ -1557,8 +1744,8 @@ fn held_1(label: Int) -> Held1
   )
 }
 
-// A path dependency defining one function once per target, read from a
-// consumer that gates nothing.
+// A path dependency naming both targets and defining one function once per
+// target, read from a consumer that gates nothing.
 fn dependency_case(graded: String, root: String) -> Outcome {
   let cases = [
     Case(
@@ -1570,14 +1757,17 @@ fn dependency_case(graded: String, root: String) -> Outcome {
   ]
   write(
     root <> "/pairdep/gleam.toml",
-    "name = \"pairdep\"\nversion = \"1.0.0\"\n",
+    "name = \"pairdep\"\nversion = \"1.0.0\"\n\n[tools.graded]\ntargets = [\"erlang\", \"javascript\"]\n",
   )
-  write(root <> "/pairdep/pairdep.graded", "assume pairdep.value : []\n")
+  write(
+    root <> "/pairdep/pairdep.graded",
+    "assume pairdep.printer : [] where returns : [L1]\n",
+  )
   write(
     root <> "/pairdep/src/pairdep.gleam",
     "@target(erlang)
-pub fn value() -> Int {
-  0
+pub fn value() -> fn() -> Nil {
+  fn() { Nil }
 }
 
 @target(javascript)
@@ -1587,7 +1777,7 @@ pub fn value() -> fn() -> Nil {
 
 @target(javascript)
 @external(javascript, \"./pairdep_ffi.mjs\", \"printer_of\")
-fn printer(label: Int) -> fn() -> Nil
+pub fn printer(label: Int) -> fn() -> Nil
 ",
   )
   write(
@@ -1600,7 +1790,28 @@ fn printer(label: Int) -> fn() -> Nil
     directory <> "/gleam.toml",
     "name = \"app\"\nversion = \"1.0.0\"\ntarget = \"erlang\"\n\n[dependencies]\ngleam_stdlib = \">= 1.0.0 and < 2.0.0\"\npairdep = { path = \"../pairdep\" }\n\n[tools.graded]\ntargets = [\"erlang\", \"javascript\"]\n",
   )
-  run_both(graded, directory, cases)
+  let fresh = run_both(graded, directory, cases)
+  // Read again over the dependency's spec, regenerated and committed: the
+  // JavaScript call reads the function it returns from that line.
+  let committed = case infer(graded, absolute(root <> "/pairdep")) {
+    Error(output) -> ["the dependency's spec did not regenerate:\n" <> output]
+    Ok(Nil) -> {
+      let #(_, why) = command(graded, ["why", "app.case_1", directory])
+      let provenance = case
+        string.contains(why, "value with effects [] (from path dependency")
+        && string.contains(
+          why,
+          "value` returns to `app/ffi.run_any`, which may run it, with effects [L1]",
+        )
+      {
+        True -> []
+        False -> ["case_1 reads no returned function from the line:\n" <> why]
+      }
+      list.append(provenance, run_both(graded, directory, cases).failures)
+    }
+  }
+  let committed = list.map(committed, string.append("spec committed: ", _))
+  Outcome(..fresh, failures: list.append(fresh.failures, committed))
 }
 
 // A function defined once per target whose `@target` attributes are written
@@ -2076,7 +2287,7 @@ fn publication_cases(graded: String, root: String) -> Outcome {
           <> name
           <> ".run_10(first: [x], second: [first]) : [] where returns : [first]\n",
       )
-      infer(graded, absolute(root <> "/" <> name))
+      let _ = infer(graded, absolute(root <> "/" <> name))
     })
   }
   let cases =
@@ -2155,11 +2366,8 @@ fn publication_cases(graded: String, root: String) -> Outcome {
       let #(on, dep, name, answered) = entry
       let answer = result.unwrap(answered, "no answer")
       let publisher =
-        statements(read(root <> "/" <> dep <> "/" <> dep <> ".graded"))
-        |> list.find(fn(line) {
-          string.starts_with(line, "effects " <> name <> "(")
-          || string.starts_with(line, "effects " <> name <> " ")
-        })
+        read(root <> "/" <> dep <> "/" <> dep <> ".graded")
+        |> statement_for(name)
         |> result.unwrap("")
       case
         published_names_agree(
@@ -2241,13 +2449,7 @@ fn publication_cases(graded: String, root: String) -> Outcome {
             read(root <> "/" <> dep.0 <> "/" <> dep.0 <> ".graded")
           list.filter_map(published_named, fn(function) {
             let name = dep.0 <> "." <> function
-            let publisher =
-              statements(published)
-              |> list.find(fn(line) {
-                string.starts_with(line, "effects " <> name <> "(")
-                || string.starts_with(line, "effects " <> name <> " ")
-              })
-              |> result.unwrap("")
+            let publisher = statement_for(published, name) |> result.unwrap("")
             case effect(name) {
               Error(_) -> Error(Nil)
               Ok(text) -> {
@@ -7889,7 +8091,7 @@ fn stale_control(graded: String, directory: String) -> Result(String, String) {
       in: directory <> "/old_dep",
       opt: [],
     )
-  infer(graded, directory <> "/old_dep")
+  let _ = infer(graded, directory <> "/old_dep")
   let regenerated = consumer_answer(graded, directory)
   case printed, set.to_list(stale), set.to_list(regenerated) {
     True, [], ["Stdout"] ->
@@ -7910,7 +8112,7 @@ fn stale_control(graded: String, directory: String) -> Result(String, String) {
 }
 
 fn consumer_answer(graded: String, directory: String) -> Set(String) {
-  infer(graded, directory <> "/consumer")
+  let _ = infer(graded, directory <> "/consumer")
   read(directory <> "/consumer/consumer.graded")
   |> string.split("\n")
   |> list.find_map(fn(line) {
@@ -7922,15 +8124,21 @@ fn consumer_answer(graded: String, directory: String) -> Set(String) {
   |> result.unwrap(set.from_list(["no answer"]))
 }
 
-fn infer(graded: String, directory: String) -> Nil {
-  let _ =
-    shellout.command(
-      run: "gleam",
-      with: ["run", "-m", "graded", "--", "infer", directory],
-      in: graded,
-      opt: [],
-    )
-  Nil
+fn infer(graded: String, directory: String) -> Result(Nil, String) {
+  case command(graded, ["infer", directory]) {
+    #(True, _) -> Ok(Nil)
+    #(False, output) -> Error(output)
+  }
+}
+
+// `graded <arguments>` run from the checkout at `graded`: whether it exited
+// zero, and what it printed.
+fn command(graded: String, arguments: List(String)) -> #(Bool, String) {
+  let run = ["run", "-m", "graded", "--", ..arguments]
+  case shellout.command(run: "gleam", with: run, in: graded, opt: []) {
+    Ok(output) -> #(True, output)
+    Error(#(_, output)) -> #(False, output)
+  }
 }
 
 fn bool_text(value: Bool) -> String {

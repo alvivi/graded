@@ -174,3 +174,26 @@ pub fn census_reads_every_target_of_a_two_target_root_test() {
   assert read(True) == #(True, True, True)
   assert read(False) == #(True, True, True)
 }
+
+pub fn each_check_line_keeps_its_own_verdict_test() {
+  let _ =
+    support.write_fixture(root, [
+      #("gleam.toml", "name = \"census\"\n"),
+      #(
+        "census.graded",
+        "assume probe.print : [Stdout]\ncheck probe.main : [Stdout]\ncheck probe.main : []\n",
+      ),
+      #(
+        "src/probe.gleam",
+        support.foreign_fn("print", "(text: String) -> Nil")
+          <> "pub fn main() -> Nil {\n  print(\"hi\")\n}\n",
+      ),
+    ])
+  let lines = census_lines("census=" <> root)
+  support.cleanup(root)
+  assert list.filter(lines, string.starts_with(_, "verdict "))
+    == [
+      "verdict census check probe.main : [Stdout] pass",
+      "verdict census check probe.main : [] fail",
+    ]
+}

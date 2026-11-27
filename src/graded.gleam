@@ -6807,6 +6807,9 @@ pub type CensusRoot {
     unknown_sources: List(#(String, List(types.CallExplanation))),
     // Every violation and unproved check, rendered as `check` prints it.
     violations: List(String),
+    // Every `check` line, beside whether every run passed it with no other
+    // `check` line in the spec.
+    verdicts: List(#(String, Bool)),
   )
 }
 
@@ -6825,18 +6828,45 @@ pub fn census_root(directory: String) -> Result(CensusRoot, GradedError) {
     [] -> [#(None, state)]
     runs -> list.map(runs, fn(entry) { #(Some(entry.0), entry.1) })
   }
+  let results =
+    list.map(runs, fn(entry) {
+      #(entry.0, census_check_results(entry.1, entry.0, builds))
+    })
   CensusRoot(
     answers: public_annotations,
     unknown_sources: list.filter_map(public_annotations, fn(ann) {
       census_unknown_sources(ann, index, runs, builds)
     }),
-    violations: target_reports(
-      cfg.spec_file,
-      list.map(runs, fn(entry) {
-        #(entry.0, census_check_results(entry.1, entry.0, builds))
-      }),
-    )
+    violations: target_reports(cfg.spec_file, results)
       |> list.flat_map(fn(report) { report.violations }),
+    verdicts: annotation.extract_checks(state.spec)
+      |> list.map(fn(check) {
+        // The spec with this `check` line as its only one, read on every run.
+        let alone =
+          list.filter(state.spec.lines, fn(line) {
+            case line {
+              AnnotationLine(annotation:, ..) ->
+                annotation.kind != types.Check || annotation == check
+              types.FieldAssumeLine(..)
+              | types.AssumeLine(..)
+              | types.RetainedAssumeLine(..)
+              | types.CommentLine(..)
+              | types.BlankLine -> True
+            }
+          })
+        let passed = {
+          use #(target, run) <- list.all(runs)
+          census_check_results(
+            InferState(..run, spec: GradedFile(alone)),
+            target,
+            builds,
+          )
+          |> list.all(fn(result) {
+            result.violations == [] && result.findings == []
+          })
+        }
+        #(annotation.format_annotation(check), passed)
+      }),
   )
 }
 

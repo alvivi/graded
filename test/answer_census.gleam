@@ -8,7 +8,8 @@
 // directory name. For each root the census computes what `graded infer` would
 // write — from the root's source, never from its committed `effects` lines —
 // the call sites behind every answer that holds `Unknown`, and every `check`
-// line's verdict against that same knowledge base. It records the imported
+// line's verdict against that same knowledge base, with the violations behind
+// it. It records the imported
 // facts it read beside them: each installed package's version, the catalog
 // file selected for it and whether it ships a spec, and each local package's
 // spec. It writes nothing under the roots.
@@ -130,7 +131,18 @@ fn report_lines(
       <> " "
       <> single_line(normalize(violation, directory))
     })
-  list.flatten([answers, unknowns, violations])
+  let verdicts =
+    list.map(report.verdicts, fn(verdict) {
+      "verdict "
+      <> label
+      <> " "
+      <> single_line(verdict.0)
+      <> case verdict.1 {
+        True -> " pass"
+        False -> " fail"
+      }
+    })
+  list.flatten([answers, unknowns, violations, verdicts])
 }
 
 // An inferred line without its leading keyword: path, bounds, term and the
