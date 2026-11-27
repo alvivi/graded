@@ -4003,6 +4003,18 @@ fn declared_constructor(
   types.constructor_on(context.constructors, module, name, context.targets)
 }
 
+// The constructor a body names `name`, through `alias` where it is
+// qualified, resolved through the imports and the definition built on the
+// body's targets.
+pub fn resolved_constructor(
+  context: ImportContext,
+  alias: Option(String),
+  name: String,
+) -> Result(types.Constructor, Nil) {
+  use module <- result.try(constructor_module(alias, name, context))
+  declared_constructor(context, module, name)
+}
+
 // Whether the module being read defines a constructor named `name`.
 fn defines_constructor(context: ImportContext, name: String) -> Bool {
   result.is_ok(declared_constructor(context, context.module_path, name))

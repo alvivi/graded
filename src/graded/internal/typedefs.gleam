@@ -435,6 +435,237 @@ fn resolve(type_: glance.Type, scope: Scope) -> TypeExpr {
   }
 }
 
+// Derived types
+//
+// The types girard records nowhere — a parameter, a pattern's variables, a
+// `use` callback, what a reference instantiates a scheme at — read off what it
+// does record: a scheme, a closure's or callee's type, a subject's type and
+// the constructor registry.
+
+// The parameter at `position` of a function type: a top-level function's from
+// its scheme, a closure's from its recorded type.
+pub fn parameter_at(
+  function: TypeExpr,
+  position: Int,
+) -> Result(TypeExpr, Nil) {
+  case function {
+    FnExpr(parameters:, ..) -> list.first(list.drop(parameters, position))
+    NamedExpr(..)
+    | TupleExpr(..)
+    | ParamExpr(..)
+    | VarExpr(..)
+    | UnresolvedExpr -> Error(Nil)
+  }
+}
+
+// What each variable a scheme quantifies stands for at one reference: the
+// scheme matched against the type recorded there. `Error(Nil)` where the two
+// differ in shape or one variable would stand for two types.
+pub fn instantiation(
+  scheme: TypeExpr,
+  instance: TypeExpr,
+) -> Result(Dict(Int, TypeExpr), Nil) {
+  matched([#(scheme, instance)], dict.new())
+}
+
+fn matched(
+  pairs: List(#(TypeExpr, TypeExpr)),
+  bound: Dict(Int, TypeExpr),
+) -> Result(Dict(Int, TypeExpr), Nil) {
+  case pairs {
+    [] -> Ok(bound)
+    [#(VarExpr(namespace: SchemeVariable(_), id:), instance), ..rest] ->
+      case dict.get(bound, id) {
+        Ok(earlier) if earlier != instance -> Error(Nil)
+        Ok(_) -> matched(rest, bound)
+        Error(Nil) -> matched(rest, dict.insert(bound, id, instance))
+      }
+    [
+      #(
+        NamedExpr(module:, name:, arguments:),
+        NamedExpr(module: m, name: n, arguments: a),
+      ),
+      ..rest
+    ]
+      if module == m && name == n
+    -> zipped(arguments, a, rest, bound)
+    [#(FnExpr(parameters:, return:), FnExpr(parameters: p, return: r)), ..rest] ->
+      zipped([return, ..parameters], [r, ..p], rest, bound)
+    [#(TupleExpr(elements:), TupleExpr(elements: e)), ..rest] ->
+      zipped(elements, e, rest, bound)
+    [#(scheme, instance), ..rest] if scheme == instance -> matched(rest, bound)
+    [_, ..] -> Error(Nil)
+  }
+}
+
+fn zipped(
+  left: List(TypeExpr),
+  right: List(TypeExpr),
+  rest: List(#(TypeExpr, TypeExpr)),
+  bound: Dict(Int, TypeExpr),
+) -> Result(Dict(Int, TypeExpr), Nil) {
+  use pairs <- result.try(list.strict_zip(left, right))
+  matched(list.append(pairs, rest), bound)
+}
+
+// The type of each variable `pattern` binds, read off `subject`, the type of
+// the value it matches, and `constructor_of`, which resolves a constructor
+// pattern's name as the body reads it. A variable this cannot place is left
+// out.
+pub fn pattern_types(
+  pattern: glance.Pattern,
+  subject: TypeExpr,
+  constructor_of: fn(option.Option(String), String) -> Result(Constructor, Nil),
+) -> List(#(String, TypeExpr)) {
+  let inner = fn(pattern, subject) {
+    pattern_types(pattern, subject, constructor_of)
+  }
+  case pattern, subject {
+    glance.PatternVariable(name:, ..), _ -> [#(name, subject)]
+    glance.PatternAssignment(pattern:, name:, ..), _ -> [
+      #(name, subject),
+      ..inner(pattern, subject)
+    ]
+    glance.PatternTuple(elements:, ..), TupleExpr(elements: types) ->
+      list.strict_zip(elements, types)
+      |> result.unwrap([])
+      |> list.flat_map(fn(pair) { inner(pair.0, pair.1) })
+    glance.PatternList(elements:, tail:, ..),
+      NamedExpr(module: "gleam", name: "List", arguments: [element])
+    ->
+      list.flat_map(elements, inner(_, element))
+      |> list.append(case tail {
+        Some(tail) -> inner(tail, subject)
+        None -> []
+      })
+    glance.PatternVariant(module:, constructor:, arguments:, ..),
+      NamedExpr(module: defining, name: type_name, arguments: type_arguments)
+    -> {
+      let fields = {
+        use built <- result.try(constructor_of(module, constructor))
+        use <- bool.guard(
+          built.module != defining || built.type_name != type_name,
+          Error(Nil),
+        )
+        use types <- result.try(instantiate(
+          list.map(built.fields, fn(field) { field.type_ }),
+          built.parameters,
+          type_arguments,
+        ))
+        let labels = list.map(built.fields, fn(field) { field.label })
+        use #(slots, _free) <- result.map(placement(arguments, labels))
+        list.zip(
+          arguments,
+          list.map(slots, fn(slot) { list.drop(types, slot) }),
+        )
+      }
+      use #(argument, types) <- list.flat_map(result.unwrap(fields, []))
+      case argument, types {
+        glance.ShorthandField(label:, ..), [type_, ..] -> [#(label, type_)]
+        glance.LabelledField(item:, ..), [type_, ..]
+        | glance.UnlabelledField(item:), [type_, ..]
+        -> inner(item, type_)
+        _, [] -> []
+      }
+    }
+    glance.PatternConcatenate(prefix_name:, rest_name:, ..), _ ->
+      list.filter_map([prefix_name, Some(rest_name)], fn(name) {
+        case name {
+          Some(glance.Named(name)) ->
+            Ok(#(name, NamedExpr("gleam", "String", [])))
+          Some(glance.Discarded(_)) | None -> Error(Nil)
+        }
+      })
+    glance.PatternTuple(..), _
+    | glance.PatternList(..), _
+    | glance.PatternVariant(..), _
+    | glance.PatternBitString(..), _
+    | glance.PatternInt(..), _
+    | glance.PatternFloat(..), _
+    | glance.PatternString(..), _
+    | glance.PatternDiscard(..), _
+    -> []
+  }
+}
+
+// The type of the callback a `use` hands its callee, whose type at the call is
+// `callee`: the written `arguments` placed by `labels`, the callee's parameter
+// labels in order, the callback takes the first slot none of them took. A
+// callee with no labels — a field or a function value — takes each argument
+// by position.
+pub fn use_callback_type(
+  callee: TypeExpr,
+  labels: List(option.Option(String)),
+  arguments: List(glance.Field(a)),
+) -> Result(TypeExpr, Nil) {
+  use parameters <- result.try(case callee {
+    FnExpr(parameters:, ..) -> Ok(parameters)
+    NamedExpr(..)
+    | TupleExpr(..)
+    | ParamExpr(..)
+    | VarExpr(..)
+    | UnresolvedExpr -> Error(Nil)
+  })
+  let labels = case labels {
+    [] -> list.map(parameters, fn(_) { None })
+    labels -> labels
+  }
+  use #(_slots, free) <- result.try(placement(arguments, labels))
+  use slot <- result.try(list.first(free))
+  parameter_at(callee, slot)
+}
+
+// The slot each of `arguments` fills among `labels`' slots: a labelled one the
+// slot its label names, every other the next slot no label takes, in order;
+// beside the slots left free.
+fn placement(
+  arguments: List(glance.Field(a)),
+  labels: List(option.Option(String)),
+) -> Result(#(List(Int), List(Int)), Nil) {
+  let slot_of = fn(label) {
+    list.index_map(labels, fn(written, slot) { #(written, slot) })
+    |> list.key_find(Some(label))
+  }
+  use taken <- result.try(
+    list.try_map(arguments, fn(argument) {
+      case argument {
+        glance.LabelledField(label:, ..) | glance.ShorthandField(label:, ..) ->
+          result.map(slot_of(label), Some)
+        glance.UnlabelledField(..) -> Ok(None)
+      }
+    }),
+  )
+  let free =
+    int.range(
+      from: list.length(labels) - 1,
+      to: -1,
+      with: [],
+      run: list.prepend,
+    )
+    |> list.filter(fn(slot) { !list.contains(taken, Some(slot)) })
+  list.try_fold(taken, #([], free), fn(acc, slot) {
+    case slot, acc.1 {
+      Some(slot), _ -> Ok(#([slot, ..acc.0], acc.1))
+      None, [next, ..rest] -> Ok(#([next, ..acc.0], rest))
+      None, [] -> Error(Nil)
+    }
+  })
+  |> result.map(fn(acc) { #(list.reverse(acc.0), acc.1) })
+}
+
+// A derived type checked against the type girard recorded at a read of the
+// same variable, where there is one: one that disagrees is no answer.
+pub fn agreed(
+  derived: TypeExpr,
+  recorded: option.Option(TypeExpr),
+) -> Result(TypeExpr, Nil) {
+  use <- bool.guard(
+    option.unwrap(option.map(recorded, fn(read) { read != derived }), False),
+    Error(Nil),
+  )
+  Ok(derived)
+}
+
 // Written function types
 //
 // Whether a written type is a function once the module's own aliases are

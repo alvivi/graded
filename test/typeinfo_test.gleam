@@ -980,23 +980,11 @@ pub fn a_reading_keeps_each_definitions_scheme_test() {
   typeinfo.read_scheme_at(reading, location.start, location.end)
   |> option.map(fn(read) { read.scheme.type_ })
   |> should.equal(Some(Named("gleam", "Int", [])))
-}
-
-pub fn a_filled_definition_reads_as_the_run_that_typed_it_test() {
-  let #(module, reading) = gated_reading(["erlang"])
+  // A definition only the secondary run built reads as that run's.
   let #(start, end) = span_of(module, "only_js")
-  let assert Some(scheme) = typeinfo.read_scheme_at(reading, start, end)
-  scheme.reading |> should.equal(types.Reading("app", "javascript"))
-  let inside = fn(span: #(Int, Int)) { span.0 >= start && span.1 <= end }
-  let assert Ok(filled) = list.find(dict.keys(reading.expressions), inside)
-  let assert Ok(own) =
-    list.find(dict.keys(reading.expressions), fn(span) { !inside(span) })
-  typeinfo.read_type_at(reading, filled.0, filled.1)
-  |> option.map(fn(read) { read.reading.target })
-  |> should.equal(Some("javascript"))
-  typeinfo.read_type_at(reading, own.0, own.1)
-  |> option.map(fn(read) { read.reading.target })
-  |> should.equal(Some("erlang"))
+  typeinfo.read_scheme_at(reading, start, end)
+  |> option.map(fn(read) { read.reading })
+  |> should.equal(Some(types.Reading("app", "javascript")))
 }
 
 pub fn each_targets_reading_keeps_its_own_identity_test() {

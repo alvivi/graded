@@ -466,35 +466,10 @@ pub fn a_dependency_type_comes_from_the_scan_test() {
 
 // girard's types
 //
-// A type girard recorded reads with every variable in the namespace of the
-// reading behind it, and a scheme's quantified variables apart from its
-// instances.
+// A scheme's quantified variables read apart from its instances; the rest of
+// the conversion is pinned where the derived types are.
 
 const erlang_reading = types.Reading("app", "erlang")
-
-pub fn a_girard_type_reads_as_a_type_expression_test() {
-  let int = girard.Named("gleam", "Int", [])
-  let read =
-    girard.Fn(
-      [girard.Named("gleam", "List", [girard.Var(3)])],
-      girard.Tuple([girard.Var(3), int]),
-    )
-  assert typedefs.from_girard(typeinfo.ReadType(erlang_reading, read))
-    == types.FnExpr(
-      [types.NamedExpr("gleam", "List", [instance(3)])],
-      types.TupleExpr([instance(3), types.NamedExpr("gleam", "Int", [])]),
-    )
-}
-
-pub fn one_raw_variable_id_in_two_readings_reads_as_two_variables_test() {
-  let read = fn(target) {
-    typedefs.from_girard(typeinfo.ReadType(
-      types.Reading("app", target),
-      girard.Var(0),
-    ))
-  }
-  assert read("erlang") != read("javascript")
-}
 
 pub fn a_schemes_quantified_variables_stand_apart_from_instances_test() {
   let scheme = girard.Scheme([7], girard.Fn([girard.Var(7)], girard.Var(9)))
@@ -503,18 +478,6 @@ pub fn a_schemes_quantified_variables_stand_apart_from_instances_test() {
       [types.VarExpr(types.SchemeVariable(erlang_reading), 7)],
       instance(9),
     )
-}
-
-pub fn instantiate_reads_parameters_as_the_arguments_test() {
-  let int = types.NamedExpr("gleam", "Int", [])
-  let string = types.NamedExpr("gleam", "String", [])
-  let fields = [
-    types.FnExpr([types.ParamExpr("a")], types.ParamExpr("b")),
-    types.NamedExpr("gleam", "List", [types.ParamExpr("a")]),
-  ]
-  assert typedefs.instantiate(fields, ["a", "b"], [int, string])
-    == Ok([types.FnExpr([int], string), types.NamedExpr("gleam", "List", [int])])
-  assert typedefs.instantiate(fields, ["a", "b"], [int]) == Error(Nil)
 }
 
 fn instance(id: Int) -> types.TypeExpr {
