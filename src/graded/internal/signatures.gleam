@@ -369,8 +369,8 @@ fn by_position(params: List(ParameterInfo)) -> List(ParameterInfo) {
 
 // Glance AST to SignatureRegistry
 //
-// Builds registry entries and the fn-typed field index from parsed modules,
-// so both project and dependency signatures come from one construction path.
+// Builds registry entries from parsed modules, so both project and dependency
+// signatures come from one construction path.
 
 // A source file read and parsed.
 pub fn parse_source_file(gleam_path: String) -> Result(Module, Nil) {
@@ -529,45 +529,6 @@ fn parameter_infos(
       },
     )
   })
-}
-
-// Function-typed *record fields* of a module's custom types, keyed by
-// `#(type_name, field_name)`. A field qualifies when its declared type is a
-// direct `fn(..)` or a module-local alias resolving to one (`fn_aliases`). Only
-// labelled fields are included — an unlabelled field can't be reached by a
-// `record.field(..)` call. The boundary-scoped analog of
-// `ordered_callback_params`: it lets the checker treat a `fn`-typed field
-// on an opaque receiver as polymorphic (a field-effect variable) instead of
-// collapsing it to `[Unknown]`.
-pub fn fn_typed_fields_from_module(
-  module: Module,
-  alias_map: Dict(String, glance.Type),
-) -> Set(#(String, String)) {
-  module.custom_types
-  |> list.flat_map(fn(definition) {
-    let type_name = definition.definition.name
-    definition.definition.variants
-    |> list.flat_map(fn(variant) { variant.fields })
-    |> list.filter_map(labelled_fn_field(type_name, _, alias_map))
-  })
-  |> set.from_list()
-}
-
-// A `#(type_name, label)` entry for a labelled, callable field; `Error(Nil)`
-// for an unlabelled or non-fn field.
-fn labelled_fn_field(
-  type_name: String,
-  field: glance.VariantField,
-  alias_map: Dict(String, glance.Type),
-) -> Result(#(String, String), Nil) {
-  case field {
-    glance.LabelledVariantField(item:, label:) ->
-      case is_fn_typed(item, alias_map) {
-        True -> Ok(#(type_name, label))
-        False -> Error(Nil)
-      }
-    _ -> Error(Nil)
-  }
 }
 
 // Glance AST detection

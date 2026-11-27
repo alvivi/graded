@@ -33,11 +33,7 @@ fn target_with_factories(
       "app",
       module,
       types.every_target(),
-      typedefs.constructors(typedefs.from_module(
-        "app",
-        module,
-        types.every_target(),
-      )),
+      own_constructors(module, "app"),
     ))
   let assert Ok(func) =
     list.find(module.functions, fn(def) { def.definition.name == "target" })
@@ -1047,13 +1043,7 @@ pub fn target() {
     )
   let context =
     extract.build_import_context(module)
-    |> extract.with_constructors(
-      typedefs.constructors(typedefs.from_module(
-        "other",
-        other,
-        types.every_target(),
-      )),
-    )
+    |> extract.with_constructors(own_constructors(other, "other"))
   let assert Ok(func) =
     list.find(module.functions, fn(def) { def.definition.name == "target" })
   extract.extract_calls(func.definition.body, context).resolved
@@ -1205,13 +1195,14 @@ fn constructions_of(src: String) -> List(types.Construction) {
 fn own_context(module: glance.Module, path: String) -> extract.ImportContext {
   extract.build_import_context(module)
   |> extract.with_module_path(path)
-  |> extract.with_constructors(
-    typedefs.constructors(typedefs.from_module(
-      path,
-      module,
-      types.every_target(),
-    )),
-  )
+  |> extract.with_constructors(own_constructors(module, path))
+}
+
+fn own_constructors(
+  module: glance.Module,
+  path: String,
+) -> types.ConstructorRegistry {
+  typedefs.constructors(typedefs.from_module(path, module, types.every_target()))
 }
 
 pub fn construction_records_a_same_module_constructor_test() {

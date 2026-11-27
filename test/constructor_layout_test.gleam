@@ -65,6 +65,11 @@ fn layout(
 
 const main_check = "check probe.main : []\n"
 
+// `probe`'s main module: `source` beside the import of the foreign `shout`.
+fn probe(source: String) -> List(#(String, String)) {
+  [#("src/probe.gleam", "import probe/ffi\n\n" <> source)]
+}
+
 pub fn a_positional_construction_reads_its_bodys_target_layout_test() {
   use #(erlang_first, run_first_on_erlang) <- list.each([
     #(True, True),
@@ -78,26 +83,23 @@ pub fn a_positional_construction_reads_its_bodys_target_layout_test() {
     False -> "ffi.shout, quiet"
   }
   let source =
-    "import probe/ffi\n\n"
-    <> boxes(erlang_first, run_first_on_erlang)
+    boxes(erlang_first, run_first_on_erlang)
     <> "@target(javascript)\npub fn main() -> Nil {\n  let box = Box("
     <> arguments
     <> ")\n  box.run()\n}\n"
-  let #(lines, violations) =
-    layout("gated", False, main_check, [#("src/probe.gleam", source)])
+  let #(lines, violations) = layout("gated", False, main_check, probe(source))
   assert lines == ["effects probe.main : [Stdout]"]
   assert list.length(violations) == 1
 }
 
 pub fn an_ungated_body_reads_the_default_targets_layout_test() {
   let source =
-    "import probe/ffi\n\n"
-    <> boxes(True, True)
+    boxes(True, True)
     <> "pub fn main() -> Nil {\n  let box = Box(quiet, ffi.shout)\n  box.run()\n}\n"
-  assert layout("ungated", False, main_check, [#("src/probe.gleam", source)])
+  assert layout("ungated", False, main_check, probe(source))
     == #(["effects probe.main : []"], [])
   let assert #(["effects probe.main : [Stdout]"], [violation]) =
-    layout("ungated_both", True, main_check, [#("src/probe.gleam", source)])
+    layout("ungated_both", True, main_check, probe(source))
   assert string.contains(violation, "shout")
   assert string.ends_with(violation, "(on javascript)")
 }
@@ -134,14 +136,12 @@ pub fn factory_and_update_templates_read_their_definitions_layout_test() {
     "let box = with_run(Box(ffi.shout, quiet), quiet)\n  box.idle()",
   ])
   let source =
-    "import probe/ffi\n\n"
-    <> boxes(True, True)
+    boxes(True, True)
     <> templates
     <> "@target(javascript)\npub fn main() -> Nil {\n  "
     <> body
     <> "\n}\n"
-  let #(lines, _violations) =
-    layout("templates", False, "", [#("src/probe.gleam", source)])
+  let #(lines, _violations) = layout("templates", False, "", probe(source))
   assert lines == ["effects probe.main : [Stdout]"]
 }
 
@@ -151,12 +151,9 @@ pub fn a_field_check_weighs_a_site_at_its_own_targets_arity_test() {
     "@target(javascript)\npub type Box {\n  Box(run: fn(Int) -> Nil)\n}\n\n"
   use definitions <- list.each([erlang <> javascript, javascript <> erlang])
   let source =
-    "import probe/ffi\n\n"
-    <> definitions
+    definitions
     <> "@target(javascript)\npub fn make() -> Box {\n  Box(run: fn(_) { ffi.shout() })\n}\n"
   let assert #(_, [violation]) =
-    layout("arity", False, "check probe.Box.run : fn(x) -> []\n", [
-      #("src/probe.gleam", source),
-    ])
+    layout("arity", False, "check probe.Box.run : fn(x) -> []\n", probe(source))
   assert string.contains(violation, "make wires probe.Box.run with effects")
 }

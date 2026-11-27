@@ -167,15 +167,10 @@ fn env_has(env: Env, name: String) -> Bool {
 // Import context and module indexes
 //
 // Per-module lookup tables precomputed before any body walk — import aliases,
-// constructor field labels, factory signatures, fn-typed fields — that call
-// resolution and classification consult.
+// the constructor registry, factory signatures — that call resolution and
+// classification consult.
 
 // Import context built from a module's import list.
-//
-// `constructors` maps a same-module custom-type constructor name to
-// the ordered labels of its fields (`None` for unlabelled positions).
-// Used to route positional arguments (`Validator(x)`) to the right
-// field label when building a `BoundConstructor`.
 pub type ImportContext {
   ImportContext(
     // The path of the module being analysed (e.g. `myapp/router`), so a
@@ -203,11 +198,6 @@ pub type ImportContext {
     // factory call resolves the result's fields like a direct construction.
     factories: Dict(String, FactorySignature),
     cross_factories: Dict(#(String, String), FactorySignature),
-    // The module's own `fn`-typed record fields, by `#(type_name, field)`. Lets
-    // the checker treat a field call on an opaque same-module receiver as
-    // polymorphic (a field-effect variable) rather than `[Unknown]`. Empty by
-    // default; populated only for the module under analysis.
-    fn_typed_fields: Set(#(String, String)),
     // The module's own top-level function names. Lets return-provenance folding
     // tell a same-module function wired into a constructor field (a traceable
     // `FieldValue`) apart from an opaque local of the same shape.
@@ -302,15 +292,6 @@ pub fn with_cross_updates(
   ImportContext(..context, cross_updates:)
 }
 
-// Attach the module's own `fn`-typed record fields, so a field call on an
-// opaque same-module receiver resolves to a field-effect variable.
-pub fn with_fn_typed_fields(
-  context: ImportContext,
-  fn_typed_fields: Set(#(String, String)),
-) -> ImportContext {
-  ImportContext(..context, fn_typed_fields:)
-}
-
 // Every module path the file imports, whatever name each import binds here —
 // the nodes an import graph draws its edges to. Read off the imports rather
 // than off `aliases`, which holds only the imports that bind a module name: a
@@ -325,17 +306,7 @@ pub fn imported_modules(module: Module) -> Set(String) {
 
 // Build import context from a parsed module's imports, read on every target.
 pub fn build_import_context(module: Module) -> ImportContext {
-  import_context_on(module, types.every_target())
-}
-
-// `build_import_context` for a module read on `targets`: a name its imports
-// bind once per target is bound as `imports_on` binds it for `targets`, and a
-// constructor reads as the definition built there states it.
-pub fn build_import_context_on(
-  module: Module,
-  targets: Set(String),
-) -> ImportContext {
-  import_context_on(module, targets)
+  build_import_context_on(module, types.every_target())
 }
 
 // `context` read for a body built on `targets`: each name its module's
@@ -375,7 +346,13 @@ pub fn imports_on(
   })
 }
 
-fn import_context_on(module: Module, targets: Set(String)) -> ImportContext {
+// `build_import_context` for a module read on `targets`: a name its imports
+// bind once per target is bound as `imports_on` binds it for `targets`, and a
+// constructor reads as the definition built there states it.
+pub fn build_import_context_on(
+  module: Module,
+  targets: Set(String),
+) -> ImportContext {
   let twice = names_bound_twice(module.imports)
   let item = fn(import_: glance.Import, unqualified: glance.UnqualifiedImport) {
     #(
@@ -446,7 +423,6 @@ fn import_context_on(module: Module, targets: Set(String)) -> ImportContext {
     targets:,
     factories: dict.new(),
     cross_factories: dict.new(),
-    fn_typed_fields: set.new(),
     functions:,
     function_sites:,
     updates: dict.new(),
@@ -4061,25 +4037,12 @@ fn unqualified_construction(
   env: Env,
 ) -> ExtractResult {
   use <- bool.guard(when: !is_constructor_name(variant), return: empty())
-  // A same-module constructor has declared labels to route positional
-  // arguments with; an imported one keeps only its labelled fields, exactly as
-  // the rest of extraction reads one.
-  let own = defines_constructor(context, variant)
   case constructor_module(None, variant, context) {
     Ok(module) ->
       construction_result(
         module,
         variant,
-        classify_constructor(
-          variant,
-          case own {
-            True -> None
-            False -> Some(module)
-          },
-          arguments,
-          context,
-          env,
-        ),
+        classify_constructor(variant, Some(module), arguments, context, env),
         span,
       )
     Error(Nil) -> empty()

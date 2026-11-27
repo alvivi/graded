@@ -1353,27 +1353,21 @@ fn resolve_field_checks(
   field_checks: List(EffectAnnotation),
   constructors: types.ConstructorRegistry,
 ) -> #(List(checker.FieldCheck), List(types.Warning)) {
-  // Every labelled field of every definition, and those whose type is a
-  // function, by `#(module, type, label)`.
-  let #(labels, callable_labels) =
-    types.every_constructor(constructors)
-    |> list.flat_map(fn(constructor) {
-      list.filter_map(constructor.fields, fn(field) {
-        option.to_result(field.label, Nil)
-        |> result.map(fn(label) {
-          #(
-            #(constructor.module, constructor.type_name, label),
-            option.is_some(field.callable),
-          )
-        })
-      })
+  use <- bool.guard(when: field_checks == [], return: #([], []))
+  // Every labelled field of every definition, by `#(module, type, label)`,
+  // beside whether its type is a function.
+  let fields =
+    list.flat_map(types.every_constructor(constructors), fn(constructor) {
+      use field <- list.filter_map(constructor.fields)
+      use label <- result.map(option.to_result(field.label, Nil))
+      #(#(constructor.module, constructor.type_name, label), field.callable)
     })
-    |> list.fold(#(set.new(), set.new()), fn(acc, entry) {
-      case entry.1 {
-        True -> #(set.insert(acc.0, entry.0), set.insert(acc.1, entry.0))
-        False -> #(set.insert(acc.0, entry.0), acc.1)
-      }
+  let labels = set.from_list(list.map(fields, fn(field) { field.0 }))
+  let callable_labels =
+    list.filter_map(fields, fn(field) {
+      option.to_result(field.1, Nil) |> result.replace(field.0)
     })
+    |> set.from_list
   // Read once for the lines that name no module.
   let labelled = checker.labels_by_type_field(labels)
   let #(chunks, warnings) =
@@ -5351,7 +5345,7 @@ fn primary_reading(
   )
 }
 
-// A secondary run's reading of one module, beside the span of every function
+// A secondary run's reading of one module, beside the span of every definition
 // that run kept — the identity the merge places a name-keyed fn-typed entry by.
 fn secondary_reading(
   module_result: girard.ModuleResult,
@@ -5361,17 +5355,7 @@ fn secondary_reading(
 ) -> #(typeinfo.ModuleReading, Dict(String, #(Int, Int))) {
   #(
     primary_reading(module_result, module, module_path, target),
-    list.fold(module.functions, dict.new(), fn(acc, definition) {
-      let function = definition.definition
-      case typeinfo.kept_on_target(definition, target) {
-        True ->
-          dict.insert(acc, function.name, #(
-            function.location.start,
-            function.location.end,
-          ))
-        False -> acc
-      }
-    }),
+    typeinfo.kept_definitions(module, target),
   )
 }
 

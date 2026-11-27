@@ -177,21 +177,33 @@ pub type ConstructorField {
 // Every constructor a package can name, by `#(defining module, constructor)`,
 // one per definition: a module may define a type once per target.
 pub opaque type ConstructorRegistry {
-  ConstructorRegistry(constructors: Dict(#(String, String), List(Constructor)))
+  ConstructorRegistry(
+    constructors: Dict(#(String, String), List(Constructor)),
+    // The same constructors by `#(defining module, type)`.
+    by_type: Dict(#(String, String), List(Constructor)),
+  )
 }
 
 pub fn no_constructors() -> ConstructorRegistry {
-  ConstructorRegistry(dict.new())
+  ConstructorRegistry(dict.new(), dict.new())
 }
 
 pub fn constructor_registry(
   constructors: List(Constructor),
 ) -> ConstructorRegistry {
-  ConstructorRegistry(
+  let index = fn(key) {
     list.fold(constructors, dict.new(), fn(acc, constructor) {
-      dict.upsert(acc, #(constructor.module, constructor.name), fn(existing) {
+      dict.upsert(acc, key(constructor), fn(existing) {
         list.append(option.unwrap(existing, []), [constructor])
       })
+    })
+  }
+  ConstructorRegistry(
+    index(fn(constructor: Constructor) {
+      #(constructor.module, constructor.name)
+    }),
+    index(fn(constructor: Constructor) {
+      #(constructor.module, constructor.type_name)
     }),
   )
 }
@@ -201,7 +213,10 @@ pub fn merge_constructors(
   a: ConstructorRegistry,
   b: ConstructorRegistry,
 ) -> ConstructorRegistry {
-  ConstructorRegistry(dict.merge(a.constructors, b.constructors))
+  ConstructorRegistry(
+    dict.merge(a.constructors, b.constructors),
+    dict.merge(a.by_type, b.by_type),
+  )
 }
 
 pub fn every_constructor(registry: ConstructorRegistry) -> List(Constructor) {
@@ -209,26 +224,47 @@ pub fn every_constructor(registry: ConstructorRegistry) -> List(Constructor) {
 }
 
 // The constructor `module` defines as `name`, as the definition a body built
-// on `targets` reads states it: the one built on its preferred targets, else
-// one built on any of them.
+// on `targets` reads states it.
 pub fn constructor_on(
   registry: ConstructorRegistry,
   module: String,
   name: String,
   targets: Set(String),
 ) -> Result(Constructor, Nil) {
-  use definitions <- result.try(
-    dict.get(registry.constructors, #(module, name)),
-  )
-  let preferred = preferred_targets(targets)
-  list.find(definitions, fn(constructor) {
-    !set.is_disjoint(constructor.targets, preferred)
-  })
-  |> result.lazy_or(fn() {
-    list.find(definitions, fn(constructor) {
-      !set.is_disjoint(constructor.targets, targets)
+  dict.get(registry.constructors, #(module, name))
+  |> result.unwrap([])
+  |> built_on(targets)
+  |> list.first
+}
+
+// The constructors of `module`'s type `type_name`, as the definition a body
+// built on `targets` reads states them.
+pub fn type_constructors_on(
+  registry: ConstructorRegistry,
+  module: String,
+  type_name: String,
+  targets: Set(String),
+) -> List(Constructor) {
+  dict.get(registry.by_type, #(module, type_name))
+  |> result.unwrap([])
+  |> built_on(targets)
+}
+
+// Those of `constructors` whose definition is built on the preferred targets
+// of `targets`, else those built on any of them.
+fn built_on(
+  constructors: List(Constructor),
+  targets: Set(String),
+) -> List(Constructor) {
+  let on = fn(on) {
+    list.filter(constructors, fn(constructor) {
+      !set.is_disjoint(constructor.targets, on)
     })
-  })
+  }
+  case on(preferred_targets(targets)) {
+    [] -> on(targets)
+    preferred -> preferred
+  }
 }
 
 // Effect sets

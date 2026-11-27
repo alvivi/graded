@@ -347,7 +347,11 @@ fn field(
           arity: list.length(parameters),
           callbacks: callback_shape(parameters, alias_map),
         ))
-      _ -> None
+      Ok(glance.NamedType(..))
+      | Ok(glance.TupleType(..))
+      | Ok(glance.VariableType(..))
+      | Ok(glance.HoleType(..))
+      | Error(Nil) -> None
     },
   )
 }
@@ -448,8 +452,13 @@ pub fn parameter_at(
   function: TypeExpr,
   position: Int,
 ) -> Result(TypeExpr, Nil) {
+  result.try(parameters(function), extract.at(_, position))
+}
+
+// A function type's parameters.
+fn parameters(function: TypeExpr) -> Result(List(TypeExpr), Nil) {
   case function {
-    FnExpr(parameters:, ..) -> list.first(list.drop(parameters, position))
+    FnExpr(parameters:, ..) -> Ok(parameters)
     NamedExpr(..)
     | TupleExpr(..)
     | ParamExpr(..)
@@ -548,24 +557,21 @@ pub fn pattern_types(
           Error(Nil),
         )
         use types <- result.try(instantiate(
-          list.map(built.fields, fn(field) { field.type_ }),
+          field_types([built]),
           built.parameters,
           type_arguments,
         ))
         let labels = list.map(built.fields, fn(field) { field.label })
         use #(slots, _free) <- result.map(placement(arguments, labels))
-        list.zip(
-          arguments,
-          list.map(slots, fn(slot) { list.drop(types, slot) }),
-        )
+        list.zip(arguments, list.map(slots, extract.at(types, _)))
       }
-      use #(argument, types) <- list.flat_map(result.unwrap(fields, []))
-      case argument, types {
-        glance.ShorthandField(label:, ..), [type_, ..] -> [#(label, type_)]
-        glance.LabelledField(item:, ..), [type_, ..]
-        | glance.UnlabelledField(item:), [type_, ..]
+      use #(argument, type_) <- list.flat_map(result.unwrap(fields, []))
+      case argument, type_ {
+        glance.ShorthandField(label:, ..), Ok(type_) -> [#(label, type_)]
+        glance.LabelledField(item:, ..), Ok(type_)
+        | glance.UnlabelledField(item:), Ok(type_)
         -> inner(item, type_)
-        _, [] -> []
+        _, Error(Nil) -> []
       }
     }
     glance.PatternConcatenate(prefix_name:, rest_name:, ..), _ ->
@@ -598,21 +604,14 @@ pub fn use_callback_type(
   labels: List(option.Option(String)),
   arguments: List(glance.Field(a)),
 ) -> Result(TypeExpr, Nil) {
-  use parameters <- result.try(case callee {
-    FnExpr(parameters:, ..) -> Ok(parameters)
-    NamedExpr(..)
-    | TupleExpr(..)
-    | ParamExpr(..)
-    | VarExpr(..)
-    | UnresolvedExpr -> Error(Nil)
-  })
+  use parameters <- result.try(parameters(callee))
   let labels = case labels {
     [] -> list.map(parameters, fn(_) { None })
     labels -> labels
   }
   use #(_slots, free) <- result.try(placement(arguments, labels))
   use slot <- result.try(list.first(free))
-  parameter_at(callee, slot)
+  extract.at(parameters, slot)
 }
 
 // The slot each of `arguments` fills among `labels`' slots: a labelled one the
@@ -622,27 +621,23 @@ fn placement(
   arguments: List(glance.Field(a)),
   labels: List(option.Option(String)),
 ) -> Result(#(List(Int), List(Int)), Nil) {
-  let slot_of = fn(label) {
-    list.index_map(labels, fn(written, slot) { #(written, slot) })
-    |> list.key_find(Some(label))
-  }
+  let slots = list.index_map(labels, fn(written, slot) { #(written, slot) })
   use taken <- result.try(
     list.try_map(arguments, fn(argument) {
       case argument {
         glance.LabelledField(label:, ..) | glance.ShorthandField(label:, ..) ->
-          result.map(slot_of(label), Some)
+          result.map(list.key_find(slots, Some(label)), Some)
         glance.UnlabelledField(..) -> Ok(None)
       }
     }),
   )
   let free =
-    int.range(
-      from: list.length(labels) - 1,
-      to: -1,
-      with: [],
-      run: list.prepend,
-    )
-    |> list.filter(fn(slot) { !list.contains(taken, Some(slot)) })
+    list.filter_map(slots, fn(entry) {
+      case list.contains(taken, Some(entry.1)) {
+        True -> Error(Nil)
+        False -> Ok(entry.1)
+      }
+    })
   list.try_fold(taken, #([], free), fn(acc, slot) {
     case slot, acc.1 {
       Some(slot), _ -> Ok(#([slot, ..acc.0], acc.1))
@@ -659,19 +654,16 @@ pub fn agreed(
   derived: TypeExpr,
   recorded: option.Option(TypeExpr),
 ) -> Result(TypeExpr, Nil) {
-  use <- bool.guard(
-    option.unwrap(option.map(recorded, fn(read) { read != derived }), False),
-    Error(Nil),
-  )
+  use <- bool.guard(recorded != None && recorded != Some(derived), Error(Nil))
   Ok(derived)
 }
 
 // Written function types
 //
 // Whether a written type is a function once the module's own aliases are
-// followed, and where its callbacks sit: the one alias-aware reading of "is
-// this a callback", so a constructor's field, a parameter and a returned type
-// cannot come to different answers.
+// followed, and where its callbacks sit: one reading for a constructor's field,
+// a parameter and a returned type, so the three cannot come to different
+// answers.
 
 // Module-local type aliases as a raw `name → aliased type` map, the input every
 // alias-aware reading resolves against.
@@ -698,7 +690,7 @@ pub fn type_alias_map(
 }
 
 // Whether two written types are the same, wherever each is written.
-pub fn same_type(left: glance.Type, right: glance.Type) -> Bool {
+fn same_type(left: glance.Type, right: glance.Type) -> Bool {
   case left, right {
     glance.NamedType(name:, module:, parameters:, ..),
       glance.NamedType(
@@ -729,7 +721,7 @@ pub fn same_type(left: glance.Type, right: glance.Type) -> Bool {
   }
 }
 
-pub fn same_types(left: List(glance.Type), right: List(glance.Type)) -> Bool {
+fn same_types(left: List(glance.Type), right: List(glance.Type)) -> Bool {
   case list.strict_zip(left, right) {
     Ok(pairs) -> list.all(pairs, fn(pair) { same_type(pair.0, pair.1) })
     Error(Nil) -> False
@@ -803,7 +795,7 @@ fn resolve_alias_seen(
 // its type resolved through `alias_map`, in order. The one place an argument
 // list is filtered for callbacks, so a reader that needs only the indices and
 // one that needs the resolved types read the same rule.
-pub fn fn_typed_arguments(
+fn fn_typed_arguments(
   types: List(glance.Type),
   alias_map: Dict(String, glance.Type),
 ) -> List(#(Int, glance.Type)) {
