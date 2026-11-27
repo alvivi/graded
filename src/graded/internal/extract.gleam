@@ -190,12 +190,14 @@ pub type ImportContext {
     // annotated with one names no module at its use site, and the module is what
     // a field `assume` for that type is keyed by.
     unqualified_types: Dict(String, QualifiedName),
-    constructors: Dict(String, List(Option(String))),
-    // Other modules' constructors, keyed by `#(defining module, variant)`, with
-    // the same ordered labels. A record is constructed positionally as readily
-    // across a module boundary as inside one, and without these an unlabelled
-    // argument routes to no field at all.
-    cross_constructors: Dict(#(String, String), List(Option(String))),
+    // Every constructor the package can name, this module's own among them. A
+    // record is constructed positionally as readily across a module boundary
+    // as inside one, and without its labels an unlabelled argument routes to
+    // no field at all.
+    constructors: types.ConstructorRegistry,
+    // The targets the body being read is built on: a constructor reads as the
+    // definition built there states it. `imports_on` narrows them.
+    targets: Set(String),
     // Same-module factory functions (bare name -> signature) and other modules'
     // factories (keyed by `#(defining module, function)`), so a let-bound
     // factory call resolves the result's fields like a direct construction.
@@ -265,17 +267,17 @@ pub fn with_factories(
   ImportContext(..context, factories:)
 }
 
-// Attach the package-wide `#(defining module, function) -> factory signature`
-// map, so a let-bound *cross-module* factory call resolves its result's fields.
-// Record the constructors other modules define, so a positional construction of
-// one routes its arguments to the right fields.
-pub fn with_cross_constructors(
+// Record the constructors the package can name, so a positional construction
+// of one routes its arguments to the right fields.
+pub fn with_constructors(
   context: ImportContext,
-  cross_constructors: Dict(#(String, String), List(Option(String))),
+  constructors: types.ConstructorRegistry,
 ) -> ImportContext {
-  ImportContext(..context, cross_constructors:)
+  ImportContext(..context, constructors:)
 }
 
+// Attach the package-wide `#(defining module, function) -> factory signature`
+// map, so a let-bound *cross-module* factory call resolves its result's fields.
 pub fn with_cross_factories(
   context: ImportContext,
   cross_factories: Dict(#(String, String), FactorySignature),
@@ -326,34 +328,28 @@ pub fn build_import_context(module: Module) -> ImportContext {
   import_context_on(module, types.every_target())
 }
 
-// `build_import_context` for a module read on `targets`: its constructors are
-// those of the custom types built on them, and a name its imports bind once per
-// target is bound as `imports_on` binds it for `targets`.
+// `build_import_context` for a module read on `targets`: a name its imports
+// bind once per target is bound as `imports_on` binds it for `targets`, and a
+// constructor reads as the definition built there states it.
 pub fn build_import_context_on(
   module: Module,
   targets: Set(String),
 ) -> ImportContext {
-  import_context_on(types_built_on(module, targets), targets)
+  import_context_on(module, targets)
 }
 
-// `context` with each name its module's imports bind once per target bound by
-// the import built on the default target where `targets` holds it, the target
-// a package naming no target is built for, and by the one built on `targets`
-// otherwise. Empty `targets` leave `context` as it is.
+// `context` read for a body built on `targets`: each name its module's
+// imports bind once per target bound by the import built on its preferred
+// targets, and each constructor read as the definition built there states it.
+// Empty `targets` leave `context` as it is.
 pub fn imports_on(
   context: ImportContext,
   targets: Set(String),
 ) -> ImportContext {
-  use <- bool.guard(
-    when: context.gated == [] || set.is_empty(targets),
-    return: context,
-  )
-  let preferred = case
-    set.is_empty(set.intersection(targets, types.default_target()))
-  {
-    True -> targets
-    False -> types.default_target()
-  }
+  use <- bool.guard(when: set.is_empty(targets), return: context)
+  let context = ImportContext(..context, targets:)
+  use <- bool.guard(when: context.gated == [], return: context)
+  let preferred = types.preferred_targets(targets)
   list.fold(context.gated, context, fn(context, binding) {
     use <- bool.guard(
       when: set.is_empty(set.intersection(binding.targets, preferred)),
@@ -433,7 +429,6 @@ fn import_context_on(module: Module, targets: Set(String)) -> ImportContext {
       },
     )
 
-  let constructors = build_constructor_registry(module)
   let functions =
     list.map(module.functions, fn(definition) { definition.definition.name })
     |> set.from_list()
@@ -447,8 +442,8 @@ fn import_context_on(module: Module, targets: Set(String)) -> ImportContext {
     aliases:,
     unqualified:,
     unqualified_types:,
-    constructors:,
-    cross_constructors: dict.new(),
+    constructors: types.no_constructors(),
+    targets:,
     factories: dict.new(),
     cross_factories: dict.new(),
     fn_typed_fields: set.new(),
@@ -460,19 +455,6 @@ fn import_context_on(module: Module, targets: Set(String)) -> ImportContext {
     gated:,
   )
   |> imports_on(targets)
-}
-
-// `module` without the custom types `@target` keeps off every one of `targets`.
-fn types_built_on(module: Module, targets: Set(String)) -> Module {
-  glance.Module(
-    ..module,
-    custom_types: list.filter(module.custom_types, is_built_on(_, targets)),
-  )
-}
-
-// Whether `@target` keeps `definition` on some of `targets`.
-fn is_built_on(definition: glance.Definition(a), targets: Set(String)) -> Bool {
-  !set.is_empty(compiled_targets(definition, targets))
 }
 
 // The names imports bind, by namespace, each as written in the importing file.
@@ -531,37 +513,6 @@ fn ambiguous(bindings: List(#(String, String))) -> List(String) {
       }
     })
   set.to_list(twice)
-}
-
-// Every constructor a module defines, keyed by `#(module path, variant)` — the
-// same ordered labels the same-module registry holds, for a reader that resolves
-// a construction to the module defining it.
-pub fn constructor_registry(
-  module_path: String,
-  module: Module,
-  targets: Set(String),
-) -> Dict(#(String, String), List(Option(String))) {
-  build_constructor_registry(types_built_on(module, targets))
-  |> dict.to_list()
-  |> list.map(fn(entry) { #(#(module_path, entry.0), entry.1) })
-  |> dict.from_list()
-}
-
-fn build_constructor_registry(
-  module: Module,
-) -> Dict(String, List(Option(String))) {
-  list.fold(module.custom_types, dict.new(), fn(acc, definition) {
-    list.fold(definition.definition.variants, acc, fn(acc2, variant) {
-      let labels =
-        list.map(variant.fields, fn(field) {
-          case field {
-            glance.LabelledVariantField(label:, ..) -> Some(label)
-            glance.UnlabelledVariantField(..) -> None
-          }
-        })
-      dict.insert(acc2, variant.name, labels)
-    })
-  })
 }
 
 // The module name an import binds in the file that writes it, beside the module
@@ -815,19 +766,19 @@ fn native_functions(
 // Detect each function in a module that is a *factory*: its body's tail is a
 // constructor call with at least one field wired to a bare parameter. Purely
 // syntactic — no knowledge base — so the whole package's factories can be
-// precomputed up front (like the constructor-label map). Keyed by bare
+// precomputed up front (like the constructor registry). Keyed by bare
 // function name.
 pub fn factory_map(
   module_path: String,
   module: Module,
   package_targets: Set(String),
-  cross_constructors: Dict(#(String, String), List(Option(String))),
+  constructors: types.ConstructorRegistry,
 ) -> Dict(String, FactorySignature) {
   signature_map(
     native_functions(module, package_targets),
     build_import_context_on(module, package_targets)
       |> with_module_path(module_path)
-      |> with_cross_constructors(cross_constructors),
+      |> with_constructors(constructors),
     package_targets,
     factory_signature,
   )
@@ -961,7 +912,7 @@ fn another_modules_variant(
 ) -> Bool {
   case alias {
     Some(_) -> True
-    None -> !dict.has_key(context.constructors, variant)
+    None -> !defines_constructor(context, variant)
   }
 }
 
@@ -1036,13 +987,13 @@ pub fn update_map(
   module_path: String,
   module: Module,
   package_targets: Set(String),
-  cross_constructors: Dict(#(String, String), List(Option(String))),
+  constructors: types.ConstructorRegistry,
 ) -> Dict(String, UpdateSignature) {
   signature_map(
     native_functions(module, package_targets),
     build_import_context_on(module, package_targets)
       |> with_module_path(module_path)
-      |> with_cross_constructors(cross_constructors),
+      |> with_constructors(constructors),
     package_targets,
     update_signature,
   )
@@ -2575,11 +2526,16 @@ fn classify_constructor(
   // this one for an unqualified construction, the resolved module for a
   // qualified one. Without them an unlabelled argument routes to no field, and
   // a positional construction wires nothing at all.
-  let declared_labels = case module {
-    None -> dict.get(context.constructors, type_name)
-    Some(module) -> dict.get(context.cross_constructors, #(module, type_name))
-  }
-  let declared_labels = result.unwrap(declared_labels, [])
+  let declared_labels =
+    declared_constructor(
+      context,
+      option.unwrap(module, context.module_path),
+      type_name,
+    )
+    |> result.map(fn(constructor) {
+      list.map(constructor.fields, fn(field) { field.label })
+    })
+    |> result.unwrap([])
   // Coverage rides the fold, derived from the routing rather than from the fact
   // that this is a direct construction: an argument that reaches no label wires
   // nothing, and every field Gleam required the caller to supply is then a
@@ -4028,13 +3984,28 @@ fn constructor_module(
   case alias {
     Some(alias) -> dict.get(context.aliases, alias)
     None ->
-      case dict.has_key(context.constructors, variant) {
+      case defines_constructor(context, variant) {
         True -> Ok(context.module_path)
         False ->
           dict.get(context.unqualified, variant)
           |> result.map(fn(imported) { imported.module })
       }
   }
+}
+
+// The constructor `module` defines as `name`, as the definition built on the
+// targets the body being read is built on states it.
+fn declared_constructor(
+  context: ImportContext,
+  module: String,
+  name: String,
+) -> Result(types.Constructor, Nil) {
+  types.constructor_on(context.constructors, module, name, context.targets)
+}
+
+// Whether the module being read defines a constructor named `name`.
+fn defines_constructor(context: ImportContext, name: String) -> Bool {
+  result.is_ok(declared_constructor(context, context.module_path, name))
 }
 
 // Construction sites
@@ -4081,7 +4052,7 @@ fn unqualified_construction(
   // A same-module constructor has declared labels to route positional
   // arguments with; an imported one keeps only its labelled fields, exactly as
   // the rest of extraction reads one.
-  let own = dict.has_key(context.constructors, variant)
+  let own = defines_constructor(context, variant)
   case constructor_module(None, variant, context) {
     Ok(module) ->
       construction_result(

@@ -18,8 +18,8 @@ import gleam/set.{type Set}
 import graded/internal/extract
 import graded/internal/typeinfo
 import graded/internal/types.{
-  type TypeExpr, FnExpr, InstanceVariable, NamedExpr, ParamExpr, SchemeVariable,
-  TupleExpr, UnresolvedExpr, VarExpr,
+  type Constructor, type TypeExpr, FnExpr, InstanceVariable, NamedExpr,
+  ParamExpr, SchemeVariable, TupleExpr, UnresolvedExpr, VarExpr,
 }
 
 // girard's types
@@ -99,8 +99,8 @@ fn substituted(type_: TypeExpr, bound: Dict(String, TypeExpr)) -> TypeExpr {
 // Definitions
 
 pub type TypeDefinition {
-  // A type with constructors: each variant's field types, in order.
-  CustomDefinition(parameters: List(String), variants: List(List(TypeExpr)))
+  // A type with constructors, in order.
+  CustomDefinition(parameters: List(String), constructors: List(Constructor))
   // `type Name(params) = aliased`.
   AliasDefinition(parameters: List(String), aliased: TypeExpr)
   // A type declared with no constructors: its representation is foreign.
@@ -151,7 +151,10 @@ fn nesting_of(
         |> list.fold(#(0, memo), fn(state, definition) {
           let #(deepest, memo) = state
           let #(level, fields) = case definition {
-            CustomDefinition(variants:, ..) -> #(1, list.flatten(variants))
+            CustomDefinition(constructors:, ..) -> #(
+              1,
+              field_types(constructors),
+            )
             AliasDefinition(aliased:, ..) -> #(0, [aliased])
             ExternalDefinition(..) -> #(0, [])
           }
@@ -205,26 +208,32 @@ pub fn from_module(
       scope
     }
   }
+  let alias_map = type_alias_map(module.type_aliases)
   let customs =
     module.custom_types
     |> list.filter(fn(definition) { compiled(definition, targets) })
     |> list.map(fn(definition) {
-      let glance.CustomType(name:, parameters:, variants:, ..) =
+      let glance.CustomType(name:, parameters:, variants:, opaque_:, ..) =
         definition.definition
+      let built = extract.compiled_targets(definition, targets)
       let scope =
-        Scope(
-          ..scope_on(extract.compiled_targets(definition, targets)),
-          parameters: set.from_list(parameters),
-        )
+        Scope(..scope_on(built), parameters: set.from_list(parameters))
       let definition = case variants {
         [] -> ExternalDefinition(parameters:)
         variants ->
           CustomDefinition(
             parameters:,
-            variants: list.map(variants, fn(variant) {
-              list.map(variant.fields, fn(field) {
-                resolve(field_type(field), scope)
-              })
+            constructors: list.index_map(variants, fn(variant, index) {
+              types.Constructor(
+                module: module_path,
+                type_name: name,
+                parameters:,
+                opaque_:,
+                targets: built,
+                index:,
+                name: variant.name,
+                fields: list.map(variant.fields, field(_, scope, alias_map)),
+              )
             }),
           )
       }
@@ -317,11 +326,51 @@ fn compiled(definition: glance.Definition(a), targets: Set(String)) -> Bool {
   !set.is_empty(extract.compiled_targets(definition, targets))
 }
 
-fn field_type(field: glance.VariantField) -> glance.Type {
-  case field {
-    glance.LabelledVariantField(item:, ..) -> item
-    glance.UnlabelledVariantField(item:) -> item
+// One field of a constructor: its label, its resolved type, and its shape
+// where the written type is a function once the module's aliases are
+// followed.
+fn field(
+  field: glance.VariantField,
+  scope: Scope,
+  alias_map: Dict(String, glance.Type),
+) -> types.ConstructorField {
+  let #(label, item) = case field {
+    glance.LabelledVariantField(item:, label:) -> #(Some(label), item)
+    glance.UnlabelledVariantField(item:) -> #(None, item)
   }
+  types.ConstructorField(
+    label:,
+    type_: resolve(item, scope),
+    callable: case resolve_function_type(item, alias_map) {
+      Ok(glance.FunctionType(_, parameters, _)) ->
+        Some(types.CallableFieldSignature(
+          arity: list.length(parameters),
+          callbacks: callback_shape(parameters, alias_map),
+        ))
+      _ -> None
+    },
+  )
+}
+
+// The field types of `constructors`, all in one list.
+fn field_types(constructors: List(Constructor)) -> List(TypeExpr) {
+  list.flat_map(constructors, fn(constructor) {
+    list.map(constructor.fields, fn(field) { field.type_ })
+  })
+}
+
+// Every constructor the definitions of `registry` hold, by the definition
+// built on each target.
+pub fn constructors(registry: TypeRegistry) -> types.ConstructorRegistry {
+  dict.values(registry.definitions)
+  |> list.flatten
+  |> list.flat_map(fn(definition) {
+    case definition {
+      CustomDefinition(constructors:, ..) -> constructors
+      AliasDefinition(..) | ExternalDefinition(..) -> []
+    }
+  })
+  |> types.constructor_registry
 }
 
 // What a type name written in one definition can refer to.
@@ -384,6 +433,164 @@ fn resolve(type_: glance.Type, scope: Scope) -> TypeExpr {
       }
     glance.HoleType(..) -> UnresolvedExpr
   }
+}
+
+// Written function types
+//
+// Whether a written type is a function once the module's own aliases are
+// followed, and where its callbacks sit: the one alias-aware reading of "is
+// this a callback", so a constructor's field, a parameter and a returned type
+// cannot come to different answers.
+
+// Module-local type aliases as a raw `name → aliased type` map, the input every
+// alias-aware reading resolves against.
+//
+// A name `@target` defines once per target as different types is left out, so
+// it reads as no alias.
+pub fn type_alias_map(
+  aliases: List(glance.Definition(glance.TypeAlias)),
+) -> Dict(String, glance.Type) {
+  let #(map, unsettled) =
+    list.fold(aliases, #(dict.new(), set.new()), fn(acc, definition) {
+      let #(map, unsettled) = acc
+      let glance.TypeAlias(name:, aliased:, ..) = definition.definition
+      case dict.get(map, name) {
+        Ok(earlier) ->
+          case same_type(earlier, aliased) {
+            True -> acc
+            False -> #(map, set.insert(unsettled, name))
+          }
+        Error(Nil) -> #(dict.insert(map, name, aliased), unsettled)
+      }
+    })
+  dict.drop(map, set.to_list(unsettled))
+}
+
+// Whether two written types are the same, wherever each is written.
+pub fn same_type(left: glance.Type, right: glance.Type) -> Bool {
+  case left, right {
+    glance.NamedType(name:, module:, parameters:, ..),
+      glance.NamedType(
+        name: other_name,
+        module: other_module,
+        parameters: other_parameters,
+        ..,
+      )
+    ->
+      name == other_name
+      && module == other_module
+      && same_types(parameters, other_parameters)
+    glance.TupleType(elements:, ..), glance.TupleType(elements: other, ..) ->
+      same_types(elements, other)
+    glance.FunctionType(parameters:, return:, ..),
+      glance.FunctionType(
+        parameters: other_parameters,
+        return: other_return,
+        ..,
+      )
+    ->
+      same_types(parameters, other_parameters)
+      && same_type(return, other_return)
+    glance.VariableType(name:, ..), glance.VariableType(name: other, ..)
+    | glance.HoleType(name:, ..), glance.HoleType(name: other, ..)
+    -> name == other
+    _, _ -> False
+  }
+}
+
+pub fn same_types(left: List(glance.Type), right: List(glance.Type)) -> Bool {
+  case list.strict_zip(left, right) {
+    Ok(pairs) -> list.all(pairs, fn(pair) { same_type(pair.0, pair.1) })
+    Error(Nil) -> False
+  }
+}
+
+// One operator parameter's callback shape: each function-typed argument's
+// index paired with that argument's own callback positions. Every layer is
+// resolved through `alias_map`, each layer exactly once.
+pub fn callback_shape(
+  param_types: List(glance.Type),
+  alias_map: Dict(String, glance.Type),
+) -> List(#(Int, List(Int))) {
+  fn_typed_arguments(param_types, alias_map)
+  |> list.map(fn(pair) {
+    let #(index, resolved) = pair
+    case resolved {
+      glance.FunctionType(_, inner, _) -> #(
+        index,
+        fn_typed_argument_positions(inner, alias_map),
+      )
+      _ -> #(index, [])
+    }
+  })
+}
+
+// Resolve a type to its underlying function type, following module-local type
+// aliases transitively (cycle-guarded). Returns the `fn(...)` type itself — not
+// a name — so an operator-shaped alias keeps its callback positions. `Error(Nil)`
+// when the type is not (transitively) a function. A producer whose return type
+// resolves here *returns a function*, so the effect of calling that function is
+// worth recording — even when it isn't operator-shaped (takes no callback).
+pub fn resolve_function_type(
+  type_: glance.Type,
+  alias_map: Dict(String, glance.Type),
+) -> Result(glance.Type, Nil) {
+  case resolve_alias(type_, alias_map) {
+    glance.FunctionType(..) as resolved -> Ok(resolved)
+    _ -> Error(Nil)
+  }
+}
+
+// What a type spells once module-local aliases are followed as far as they go.
+// A type that names no alias is its own answer, and so is the alias a cycle
+// closes on — so every caller reads the chain's end without a `Result` for
+// "went nowhere", which is not a failure.
+fn resolve_alias(
+  type_: glance.Type,
+  alias_map: Dict(String, glance.Type),
+) -> glance.Type {
+  resolve_alias_seen(type_, alias_map, set.new())
+}
+
+fn resolve_alias_seen(
+  type_: glance.Type,
+  alias_map: Dict(String, glance.Type),
+  seen: Set(String),
+) -> glance.Type {
+  case type_ {
+    glance.NamedType(name:, module: None, ..) ->
+      case set.contains(seen, name), dict.get(alias_map, name) {
+        False, Ok(aliased) ->
+          resolve_alias_seen(aliased, alias_map, set.insert(seen, name))
+        _, _ -> type_
+      }
+    _ -> type_
+  }
+}
+
+// The function-typed arguments of a type list: each one's index paired with
+// its type resolved through `alias_map`, in order. The one place an argument
+// list is filtered for callbacks, so a reader that needs only the indices and
+// one that needs the resolved types read the same rule.
+pub fn fn_typed_arguments(
+  types: List(glance.Type),
+  alias_map: Dict(String, glance.Type),
+) -> List(#(Int, glance.Type)) {
+  types
+  |> list.index_map(fn(type_, index) { #(index, type_) })
+  |> list.filter_map(fn(pair) {
+    use resolved <- result.map(resolve_function_type(pair.1, alias_map))
+    #(pair.0, resolved)
+  })
+}
+
+// Their indices alone — the callback positions for an operator parameter's
+// own argument list.
+pub fn fn_typed_argument_positions(
+  types: List(glance.Type),
+  alias_map: Dict(String, glance.Type),
+) -> List(Int) {
+  fn_typed_arguments(types, alias_map) |> list.map(fn(pair) { pair.0 })
 }
 
 // Function kinds
@@ -844,8 +1051,8 @@ fn mentioned(type_: TypeExpr, acc: List(Key)) -> List(Key) {
 
 fn definition_mentions(definition: TypeDefinition) -> List(Key) {
   case definition {
-    CustomDefinition(variants:, ..) ->
-      list.fold(list.flatten(variants), [], fn(acc, type_) {
+    CustomDefinition(constructors:, ..) ->
+      list.fold(field_types(constructors), [], fn(acc, type_) {
         mentioned(type_, acc)
       })
     AliasDefinition(aliased:, ..) -> mentioned(aliased, [])
@@ -982,8 +1189,8 @@ fn summary(
 ) -> Summary {
   let parameters = definition_parameters(definition)
   let read = case definition {
-    CustomDefinition(variants:, ..) ->
-      contribution_all(list.flatten(variants), summaries)
+    CustomDefinition(constructors:, ..) ->
+      contribution_all(field_types(constructors), summaries)
     AliasDefinition(aliased:, ..) -> contribution(aliased, summaries)
     ExternalDefinition(..) ->
       case set.contains(containers, key) {

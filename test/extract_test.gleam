@@ -7,6 +7,7 @@ import gleam/set.{type Set}
 import gleam/string
 import gleeunit/should
 import graded/internal/extract
+import graded/internal/typedefs
 import graded/internal/types.{
   type QualifiedName, Build, CallResult, Choice, FieldParam, FieldPath,
   FieldValue, FunctionRef, Join, Opaque, OtherExpression, ParameterRoot,
@@ -27,12 +28,16 @@ fn target_with_factories(
 ) -> #(glance.Function, extract.ImportContext) {
   let assert Ok(module) = glance.module(src)
   let ctx =
-    extract.build_import_context(module)
+    own_context(module, "")
     |> extract.with_factories(extract.factory_map(
       "app",
       module,
       types.every_target(),
-      dict.new(),
+      typedefs.constructors(typedefs.from_module(
+        "app",
+        module,
+        types.every_target(),
+      )),
     ))
   let assert Ok(func) =
     list.find(module.functions, fn(def) { def.definition.name == "target" })
@@ -389,7 +394,7 @@ import gleam/erlang/process.{type Selector, type Subject}
 
 fn parse_and_extract(src: String) -> extract.ExtractResult {
   let assert Ok(module) = glance.module(src)
-  let ctx = extract.build_import_context(module)
+  let ctx = own_context(module, "")
   let assert Ok(func) =
     list.find(module.functions, fn(def) { def.definition.name == "target" })
   extract.extract_calls(func.definition.body, ctx)
@@ -399,7 +404,7 @@ fn parse_and_extract(src: String) -> extract.ExtractResult {
 // pipeline walks a body.
 fn parse_and_extract_function(src: String) -> extract.ExtractResult {
   let assert Ok(module) = glance.module(src)
-  let ctx = extract.build_import_context(module)
+  let ctx = own_context(module, "")
   let assert Ok(func) =
     list.find(module.functions, fn(def) { def.definition.name == "target" })
   extract.extract_function_calls(func.definition, ctx)
@@ -1036,10 +1041,18 @@ pub fn target() {
   v.to_error(1)
 }"
   let assert Ok(module) = glance.module(src)
+  let assert Ok(other) =
+    glance.module(
+      "pub type Validator {\n  Validator(to_error: fn(Int) -> Nil)\n}\n",
+    )
   let context =
     extract.build_import_context(module)
-    |> extract.with_cross_constructors(
-      dict.from_list([#(#("other", "Validator"), [Some("to_error")])]),
+    |> extract.with_constructors(
+      typedefs.constructors(typedefs.from_module(
+        "other",
+        other,
+        types.every_target(),
+      )),
     )
   let assert Ok(func) =
     list.find(module.functions, fn(def) { def.definition.name == "target" })
@@ -1182,12 +1195,23 @@ pub fn an_unreadable_target_argument_stays_foreign_test() {
 
 fn constructions_of(src: String) -> List(types.Construction) {
   let assert Ok(module) = glance.module(src)
-  let ctx =
-    extract.build_import_context(module)
-    |> extract.with_module_path("app")
+  let ctx = own_context(module, "app")
   let assert Ok(func) =
     list.find(module.functions, fn(def) { def.definition.name == "target" })
   extract.extract_function_calls(func.definition, ctx).constructions
+}
+
+// `module`'s context at `path`, its own constructors in reach.
+fn own_context(module: glance.Module, path: String) -> extract.ImportContext {
+  extract.build_import_context(module)
+  |> extract.with_module_path(path)
+  |> extract.with_constructors(
+    typedefs.constructors(typedefs.from_module(
+      path,
+      module,
+      types.every_target(),
+    )),
+  )
 }
 
 pub fn construction_records_a_same_module_constructor_test() {

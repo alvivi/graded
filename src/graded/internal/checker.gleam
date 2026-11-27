@@ -2208,7 +2208,7 @@ fn unwalked_summaries(
   reading: typeinfo.ModuleReading,
   package_targets: types.PackageTargets,
 ) -> dict.Dict(String, #(EffectTerm, List(ParamBound))) {
-  let alias_map = signatures.type_alias_map(module.type_aliases)
+  let alias_map = typedefs.type_alias_map(module.type_aliases)
   build_function_map(module, package_targets)
   |> dict.values
   |> list.filter(selected)
@@ -2690,30 +2690,35 @@ fn module_import_context(
   knowledge_base: KnowledgeBase,
   package_targets: types.PackageTargets,
 ) -> ImportContext {
-  extract.build_import_context_on(
-    module,
-    types.declaration_targets(package_targets),
-  )
+  let targets = types.declaration_targets(package_targets)
+  // The module's own constructors over the package's, read from the module
+  // itself whatever the knowledge base holds.
+  let constructors =
+    types.merge_constructors(
+      effects.constructors(knowledge_base),
+      typedefs.constructors(typedefs.from_module(module_path, module, targets)),
+    )
+  extract.build_import_context_on(module, targets)
   |> extract.with_module_path(module_path)
   |> extract.with_package_targets(package_targets)
   |> extract.with_factories(extract.factory_map(
     module_path,
     module,
-    types.declaration_targets(package_targets),
-    effects.constructors(knowledge_base),
+    targets,
+    constructors,
   ))
   |> extract.with_updates(extract.update_map(
     module_path,
     module,
-    types.declaration_targets(package_targets),
-    effects.constructors(knowledge_base),
+    targets,
+    constructors,
   ))
   |> extract.with_cross_factories(effects.factories(knowledge_base))
   |> extract.with_cross_updates(effects.updates(knowledge_base))
-  |> extract.with_cross_constructors(effects.constructors(knowledge_base))
+  |> extract.with_constructors(constructors)
   |> extract.with_fn_typed_fields(signatures.fn_typed_fields_from_module(
     module,
-    signatures.type_alias_map(module.type_aliases),
+    typedefs.type_alias_map(module.type_aliases),
   ))
 }
 
@@ -4114,7 +4119,7 @@ pub fn build_scc_ids(
   // silently drop a fn-typed parameter and let an effect-polymorphic function be
   // wrongly collapsed. Resolving aliases ourselves keeps the collapse decision
   // independent of girard's availability.
-  let fn_alias_types = signatures.type_alias_map(module.type_aliases)
+  let fn_alias_types = typedefs.type_alias_map(module.type_aliases)
   let callbacks =
     list.fold(definitions, dict.new(), fn(acc, definition) {
       dict.insert(
@@ -5143,7 +5148,6 @@ pub fn check_field_sites(
   module: Module,
   module_path: String,
   checks: List(FieldCheck),
-  field_index: types.FieldIndex,
   knowledge_base: KnowledgeBase,
   registry: SignatureRegistry,
   reading: typeinfo.ModuleReading,
@@ -5192,7 +5196,6 @@ pub fn check_field_sites(
             definition.definition,
             module_path,
             checks,
-            field_index,
             module_functions,
             context,
             knowledge_base,
@@ -5229,7 +5232,6 @@ fn function_field_sites(
   function: Function,
   module_path: String,
   checks: List(FieldCheck),
-  field_index: types.FieldIndex,
   module_functions: Set(String),
   context: ImportContext,
   knowledge_base: KnowledgeBase,
@@ -5276,15 +5278,8 @@ fn function_field_sites(
   }
   list.fold(
     list.append(
-      constructed_fields(extracted, function.name, checks, field_index),
-      template_fields(
-        extracted,
-        function.name,
-        checks,
-        field_index,
-        context,
-        module_path,
-      ),
+      constructed_fields(extracted, function.name, checks, context),
+      template_fields(extracted, function.name, checks, context, module_path),
     ),
     #(empty_site_report(), memo),
     weigh,
@@ -5331,13 +5326,13 @@ fn constructed_fields(
   extracted: extract.ExtractResult,
   enclosing: String,
   checks: List(FieldCheck),
-  field_index: types.FieldIndex,
+  context: ImportContext,
 ) -> List(WiredField) {
   use construction <- list.flat_map(extracted.constructions)
   use #(check, signature, site) <- list.flat_map(matching_checks(
     construction.constructor,
     checks,
-    field_index,
+    context,
     enclosing,
   ))
   case dict.get(construction.fields, check.field) {
@@ -5353,7 +5348,6 @@ fn template_fields(
   extracted: extract.ExtractResult,
   enclosing: String,
   checks: List(FieldCheck),
-  field_index: types.FieldIndex,
   context: ImportContext,
   module_path: String,
 ) -> List(WiredField) {
@@ -5361,7 +5355,7 @@ fn template_fields(
   use #(check, signature, site) <- list.flat_map(matching_checks(
     call.constructor,
     checks,
-    field_index,
+    context,
     enclosing,
   ))
   case dict.get(call.fields, check.field) {
@@ -5383,38 +5377,46 @@ fn template_fields(
 }
 
 // The checks one constructor's sites answer to, each with the callable
-// signature of the variant actually built. A label callable in some variants
-// and not this one is not this check's business.
+// signature of the variant actually built, as the definition built on the
+// body's targets states it. A label callable in some variants and not this one
+// is not this check's business.
 fn matching_checks(
   built: types.BuiltConstructor,
   checks: List(FieldCheck),
-  field_index: types.FieldIndex,
+  context: ImportContext,
   enclosing: String,
 ) -> List(#(FieldCheck, types.CallableFieldSignature, types.ConstructionSite)) {
-  case dict.get(field_index.variant_types, #(built.module, built.variant)) {
+  case
+    types.constructor_on(
+      context.constructors,
+      built.module,
+      built.variant,
+      context.targets,
+    )
+  {
     Error(Nil) -> []
-    Ok(type_name) -> {
+    Ok(constructor) -> {
       let site =
         types.ConstructionSite(
           function: enclosing,
           constructor: types.ConstructorIdentity(
             module: built.module,
-            type_name:,
+            type_name: constructor.type_name,
             variant: built.variant,
           ),
         )
       use check <- list.filter_map(checks)
       use <- bool.guard(
-        when: check.module != built.module || check.type_name != type_name,
+        when: check.module != built.module
+          || check.type_name != constructor.type_name,
         return: Error(Nil),
       )
-      dict.get(field_index.callable, #(
-        built.module,
-        type_name,
-        built.variant,
-        check.field,
-      ))
-      |> result.map(fn(signature) { #(check, signature, site) })
+      list.find_map(constructor.fields, fn(field) {
+        case field.label == Some(check.field), field.callable {
+          True, Some(signature) -> Ok(#(check, signature, site))
+          _, _ -> Error(Nil)
+        }
+      })
     }
   }
 }

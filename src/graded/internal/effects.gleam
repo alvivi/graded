@@ -117,11 +117,9 @@ pub type KnowledgeBase {
     // http)`) compose an overlay of its base. Same-module builders are derived
     // locally, like factories.
     updates: Dict(#(String, String), UpdateSignature),
-    // Package-wide constructor field labels, keyed by `#(defining module,
-    // variant)`. Lets a construction of another module's record route its
-    // positional arguments to the fields they fill. (A same-module
-    // constructor's labels are derived locally from the module.)
-    constructors: Dict(#(String, String), List(Option(String))),
+    // Every constructor the package can name. Lets a construction of another
+    // module's record route its positional arguments to the fields they fill.
+    constructors: types.ConstructorRegistry,
     // Module-level externals: a whole module's declared effect paired with the
     // source that declared it, keyed by module name. Consulted by `lookup` when
     // `all_effects` has no entry for a name, so every function in the module
@@ -463,7 +461,7 @@ pub fn knowledge_base_from_catalog(
     // from specs (a serialized signature could skew from the source a consumer
     // compiled against); this starts empty.
     updates: dict.new(),
-    constructors: dict.new(),
+    constructors: types.no_constructors(),
     // A dependency's module-level external wins over a catalog one for the same
     // module, and over the catalog's per-function entries for a module that
     // package ships, which `standing` has already cleared.
@@ -497,7 +495,7 @@ pub fn new_knowledge_base() -> KnowledgeBase {
     returned_operators: dict.new(),
     factories: dict.new(),
     updates: dict.new(),
-    constructors: dict.new(),
+    constructors: types.no_constructors(),
     module_effects: dict.new(),
     provenance: dict.new(),
     foreign_functions: dict.new(),
@@ -538,7 +536,7 @@ pub fn empty_knowledge_base(
     returned_operators: dict.new(),
     factories: dict.new(),
     updates: dict.new(),
-    constructors: dict.new(),
+    constructors: types.no_constructors(),
     module_effects: cat_module_effects,
     provenance: dict.new(),
     foreign_functions: dict.new(),
@@ -2455,24 +2453,27 @@ pub fn updates(
   knowledge_base.updates
 }
 
-// Merge a constructor-label map (keyed by `#(module, variant)`) into the
-// knowledge base, on the same terms as the builder maps above: derived from
-// source at run time, dependency modules first and the current package last.
+// Merge a constructor registry into the knowledge base, on the same terms as
+// the builder maps above: derived from source at run time, dependency modules
+// first and the current package last.
 pub fn with_constructors(
   knowledge_base: KnowledgeBase,
-  constructors: Dict(#(String, String), List(Option(String))),
+  constructors: types.ConstructorRegistry,
 ) -> KnowledgeBase {
   KnowledgeBase(
     ..knowledge_base,
-    constructors: dict.merge(knowledge_base.constructors, constructors),
+    constructors: types.merge_constructors(
+      knowledge_base.constructors,
+      constructors,
+    ),
   )
 }
 
-// The package-wide constructor-label map, for threading into a module's
-// extraction context as the constructors other modules define.
+// The package-wide constructor registry, for threading into a module's
+// extraction context.
 pub fn constructors(
   knowledge_base: KnowledgeBase,
-) -> Dict(#(String, String), List(Option(String))) {
+) -> types.ConstructorRegistry {
   knowledge_base.constructors
 }
 
@@ -2696,7 +2697,7 @@ pub fn lookup_provenance(
 
 pub type StructuralBaseline {
   StructuralBaseline(
-    constructors: Dict(#(String, String), List(Option(String))),
+    constructors: types.ConstructorRegistry,
     factories: Dict(#(String, String), FactorySignature),
     updates: Dict(#(String, String), UpdateSignature),
     provenance: Dict(QualifiedName, ReturnProvenance),
@@ -2711,7 +2712,7 @@ pub type StructuralBaseline {
 // base's own.
 pub fn with_structural_baseline(
   knowledge_base: KnowledgeBase,
-  constructors: Dict(#(String, String), List(Option(String))),
+  constructors: types.ConstructorRegistry,
   factories: Dict(#(String, String), FactorySignature),
   updates: Dict(#(String, String), UpdateSignature),
   modules: Set(String),
@@ -2771,10 +2772,10 @@ fn map_baseline(
   }
 }
 
-// The constructor labels the baseline holds, where there is one.
+// The constructors the baseline holds, where there is one.
 pub fn baseline_constructors(
   knowledge_base: KnowledgeBase,
-) -> Option(Dict(#(String, String), List(Option(String)))) {
+) -> Option(types.ConstructorRegistry) {
   option.map(knowledge_base.structural_baseline, fn(baseline) {
     baseline.constructors
   })

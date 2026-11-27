@@ -1,10 +1,12 @@
 import glance
 import gleam/dict
+import gleam/int
 import gleam/list
 import gleam/option.{None, Some}
 import gleam/set
 import gleeunit/should
 import graded/internal/signatures
+import graded/internal/typedefs
 import graded/internal/types.{QualifiedName}
 import simplifile
 
@@ -24,7 +26,7 @@ pub fn apply(f: fn(Int) -> Int, x: Int) -> Int {
   let assert [definition] = module.functions
   signatures.ordered_callback_params(
     definition.definition,
-    signatures.type_alias_map(module.type_aliases),
+    typedefs.type_alias_map(module.type_aliases),
     set.new(),
   )
   |> should.equal(["f"])
@@ -41,7 +43,7 @@ pub fn greet(name: String) -> String {
   let assert [definition] = module.functions
   signatures.ordered_callback_params(
     definition.definition,
-    signatures.type_alias_map(module.type_aliases),
+    typedefs.type_alias_map(module.type_aliases),
     set.new(),
   )
   |> should.equal([])
@@ -58,7 +60,7 @@ pub fn apply(f, x) {
   let assert [definition] = module.functions
   signatures.ordered_callback_params(
     definition.definition,
-    signatures.type_alias_map(module.type_aliases),
+    typedefs.type_alias_map(module.type_aliases),
     set.new(),
   )
   |> should.equal([])
@@ -75,7 +77,7 @@ pub fn apply2(f: fn(Int) -> Int, g: fn(Int) -> Int, x: Int) -> Int {
   let assert [definition] = module.functions
   signatures.ordered_callback_params(
     definition.definition,
-    signatures.type_alias_map(module.type_aliases),
+    typedefs.type_alias_map(module.type_aliases),
     set.new(),
   )
   |> should.equal(["f", "g"])
@@ -128,18 +130,37 @@ pub type Wrapped {
 //
 // The shape a field `check` measures a construction site against: the field's
 // own arity, and for each fn-typed parameter that parameter's own callback
-// positions. Keyed per variant, because variants of one type may give a label
-// different types.
+// positions. Read per constructor in the registry, because variants of one
+// type may give a label different types.
 
-fn field_index_of(source: String) -> types.FieldIndex {
+fn constructors_of(source: String) -> List(types.Constructor) {
   let assert Ok(module) = glance.module(source)
-  signatures.field_index_from_module("app", module, alias_map_of(module))
+  typedefs.from_module("app", module, types.every_target())
+  |> typedefs.constructors
+  |> types.every_constructor
 }
 
 fn callable_fields(
   source: String,
 ) -> dict.Dict(#(String, String, String, String), types.CallableFieldSignature) {
-  field_index_of(source).callable
+  list.flat_map(constructors_of(source), fn(constructor) {
+    list.filter_map(constructor.fields, fn(field) {
+      case field.label, field.callable {
+        Some(label), Some(signature) ->
+          Ok(#(
+            #(
+              constructor.module,
+              constructor.type_name,
+              constructor.name,
+              label,
+            ),
+            signature,
+          ))
+        _, _ -> Error(Nil)
+      }
+    })
+  })
+  |> dict.from_list
 }
 
 pub fn callable_field_records_arity_and_callbacks_test() {
@@ -206,37 +227,21 @@ pub type Handler {
   )
 }
 
-pub fn field_index_records_every_labelled_field_test() {
-  // Callable or not: a `check` naming a field that exists and is not callable
-  // is a different diagnostic from one naming no field at all.
-  field_index_of(
-    "
-pub type Handler {
-  Handler(run: fn() -> Nil, name: String, fn() -> Nil)
-}
-",
-  ).labels
-  |> should.equal(
-    set.from_list([#("app", "Handler", "run"), #("app", "Handler", "name")]),
-  )
-}
-
-pub fn field_index_maps_each_variant_to_its_type_test() {
+pub fn the_registry_maps_each_variant_to_its_type_test() {
   // A construction site names its variant while a `check` names the type.
-  field_index_of(
+  constructors_of(
     "
 pub type Handler {
   Simple(run: fn() -> Nil)
   Detailed(run: fn() -> Nil)
 }
 ",
-  ).variant_types
-  |> should.equal(
-    dict.from_list([
-      #(#("app", "Simple"), "Handler"),
-      #(#("app", "Detailed"), "Handler"),
-    ]),
   )
+  |> list.map(fn(constructor) {
+    #(constructor.name, constructor.type_name, constructor.index)
+  })
+  |> list.sort(fn(a, b) { int.compare(a.2, b.2) })
+  |> should.equal([#("Simple", "Handler", 0), #("Detailed", "Handler", 1)])
 }
 
 pub fn callable_field_resolves_an_alias_test() {
@@ -276,7 +281,7 @@ pub type Handler {
 // module-local aliases, keeping callback positions.
 
 fn alias_map_of(module: glance.Module) -> dict.Dict(String, glance.Type) {
-  signatures.type_alias_map(module.type_aliases)
+  typedefs.type_alias_map(module.type_aliases)
 }
 
 fn return_type_of(module: glance.Module, name: String) -> glance.Type {
@@ -295,7 +300,7 @@ pub fn make() -> R { fn() { Nil } }
   let assert Ok(module) = glance.module(source)
   let map = alias_map_of(module)
   let rt = return_type_of(module, "make")
-  signatures.resolve_function_type(rt, map) |> should.be_ok()
+  typedefs.resolve_function_type(rt, map) |> should.be_ok()
   signatures.returned_callback_positions(rt, map) |> should.equal(Ok([]))
 }
 
@@ -308,7 +313,7 @@ pub fn make() -> A { fn() { Nil } }
 "
   let assert Ok(module) = glance.module(source)
   let map = alias_map_of(module)
-  signatures.resolve_function_type(return_type_of(module, "make"), map)
+  typedefs.resolve_function_type(return_type_of(module, "make"), map)
   |> should.be_ok()
 }
 
@@ -321,7 +326,7 @@ pub fn make() -> A { fn() { Nil } }
 "
   let assert Ok(module) = glance.module(source)
   let map = alias_map_of(module)
-  signatures.resolve_function_type(return_type_of(module, "make"), map)
+  typedefs.resolve_function_type(return_type_of(module, "make"), map)
   |> should.be_error()
 }
 
@@ -333,7 +338,7 @@ pub fn make() -> Id { 1 }
 "
   let assert Ok(module) = glance.module(source)
   let map = alias_map_of(module)
-  signatures.resolve_function_type(return_type_of(module, "make"), map)
+  typedefs.resolve_function_type(return_type_of(module, "make"), map)
   |> should.be_error()
 }
 
@@ -374,7 +379,7 @@ pub fn make() -> foo.Resolver { todo }
 "
   let assert Ok(module) = glance.module(source)
   let map = alias_map_of(module)
-  signatures.resolve_function_type(return_type_of(module, "make"), map)
+  typedefs.resolve_function_type(return_type_of(module, "make"), map)
   |> should.be_error()
 }
 
@@ -578,7 +583,7 @@ pub fn callback_slots_bind_every_callback_position_test() {
       "pub type Action = fn() -> Nil\npub fn f(" <> row.params <> ") { Nil }\n"
     let assert Ok(module) = glance.module(source)
     let assert [definition] = module.functions
-    let alias_map = signatures.type_alias_map(module.type_aliases)
+    let alias_map = typedefs.type_alias_map(module.type_aliases)
     let registry = signatures.from_glance_module("m", module)
     let name = QualifiedName(module: "m", function: "f")
     #(

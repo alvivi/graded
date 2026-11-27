@@ -1135,7 +1135,6 @@ fn context_check_results(
       parsed,
       reported,
       directory,
-      ctx.field_index,
       knowledge_base,
       registry,
       type_info,
@@ -1171,7 +1170,6 @@ fn check_modules(
   parsed: List(#(String, glance.Module)),
   modules: List(#(String, glance.Module)),
   directory: String,
-  field_index: types.FieldIndex,
   knowledge_base: KnowledgeBase,
   registry: SignatureRegistry,
   type_info: typeinfo.TypeInfo,
@@ -1187,7 +1185,6 @@ fn check_modules(
       field_checks,
       parsed,
       directory,
-      field_index,
       knowledge_base,
       registry,
       type_info,
@@ -1248,7 +1245,6 @@ fn field_check_results(
   field_checks: List(EffectAnnotation),
   parsed: List(#(String, glance.Module)),
   directory: String,
-  field_index: types.FieldIndex,
   knowledge_base: KnowledgeBase,
   registry: SignatureRegistry,
   type_info: typeinfo.TypeInfo,
@@ -1267,7 +1263,8 @@ fn field_check_results(
   // weighed at all; a `where returns` clause leaves the budget on the same line
   // supported, so that line still is.
   let weighable = list.filter(field_checks, fn(ann) { ann.params == [] })
-  let #(checks, unmatched) = resolve_field_checks(weighable, field_index)
+  let #(checks, unmatched) =
+    resolve_field_checks(weighable, effects.constructors(knowledge_base))
   use <- bool.lazy_guard(when: checks == [], return: fn() {
     FieldCheckResults(
       findings: dict.new(),
@@ -1285,7 +1282,6 @@ fn field_check_results(
           module,
           module_path,
           checks,
-          field_index,
           knowledge_base,
           registry,
           typeinfo.reading_for_module(type_info, module_path),
@@ -1355,25 +1351,38 @@ fn unsupported_field_finding(
 // name, since the line has no other way to say which.
 fn resolve_field_checks(
   field_checks: List(EffectAnnotation),
-  field_index: types.FieldIndex,
+  constructors: types.ConstructorRegistry,
 ) -> #(List(checker.FieldCheck), List(types.Warning)) {
-  let callable_labels =
-    field_index.callable
-    |> dict.keys()
-    |> list.map(fn(key) {
-      let #(module, type_name, _variant, field) = key
-      #(module, type_name, field)
+  // Every labelled field of every definition, and those whose type is a
+  // function, by `#(module, type, label)`.
+  let #(labels, callable_labels) =
+    types.every_constructor(constructors)
+    |> list.flat_map(fn(constructor) {
+      list.filter_map(constructor.fields, fn(field) {
+        option.to_result(field.label, Nil)
+        |> result.map(fn(label) {
+          #(
+            #(constructor.module, constructor.type_name, label),
+            option.is_some(field.callable),
+          )
+        })
+      })
     })
-    |> set.from_list()
+    |> list.fold(#(set.new(), set.new()), fn(acc, entry) {
+      case entry.1 {
+        True -> #(set.insert(acc.0, entry.0), set.insert(acc.1, entry.0))
+        False -> #(set.insert(acc.0, entry.0), acc.1)
+      }
+    })
   // Read once for the lines that name no module.
-  let labelled = checker.labels_by_type_field(field_index.labels)
+  let labelled = checker.labels_by_type_field(labels)
   let #(chunks, warnings) =
     list.fold(field_checks, #([], []), fn(acc, ann) {
       let #(checks, warnings) = acc
       let targets = case annotation.split_type_field_name(ann.function) {
         Error(Nil) -> []
         Ok(#(Some(module), type_name, field)) ->
-          case set.contains(field_index.labels, #(module, type_name, field)) {
+          case set.contains(labels, #(module, type_name, field)) {
             True -> [#(module, type_name, field)]
             False -> []
           }
@@ -1439,11 +1448,6 @@ type ProjectContext {
     // `assume` line gives it — a question this walk already parsed
     // every dependency module to answer for the registry.
     dependencies: DependencySources,
-    // What this package's own modules and its dependencies' say about their
-    // custom types' record fields. A field `check` is package-wide and reaches
-    // a dependency-defined type, so what it measures a site against is
-    // gathered package-wide too.
-    field_index: types.FieldIndex,
     // Module path -> source file for the whole dependency tree, walked once
     // when this context was assembled (girard's resolver reads it) and held so
     // the spec lint weighs its declaring lines against the same scan rather
@@ -1676,7 +1680,7 @@ fn defines_function_capable_type_per_target(
 type ContextBase {
   ContextBase(
     context: ProjectContext,
-    constructors: Dict(#(String, String), List(Option(String))),
+    constructors: types.ConstructorRegistry,
     declared_modules: Set(String),
     // The project's own lines this run refused, where it is one of several.
     refused: List(OwnViolation),
@@ -1829,8 +1833,8 @@ fn context_base(
     )
 
   // Built once for the whole run: every module's factory scan below routes its
-  // constructions through the same labels.
-  let constructors = package_constructors(index, dep_sources, package_targets)
+  // constructions through the same constructors.
+  let constructors = typedefs.constructors(type_definitions)
 
   // Read once: the run's knowledge base starts from it, and so does the
   // baseline a newly loaded package is weighed against.
@@ -1950,7 +1954,6 @@ fn context_base(
         knowledge_base: kb_base,
         catalog:,
         dependencies: dep_sources,
-        field_index: package_field_index(dep_sources, index),
         dep_files:,
         local_packages: local,
         placement_files: placement_files(dep_files, local),
@@ -3234,12 +3237,12 @@ fn module_callback_params(
 // declared type, so a body handing back a closure under no annotation carries
 // no summary either.
 fn producer_names(module: glance.Module) -> Set(String) {
-  let aliases = signatures.type_alias_map(module.type_aliases)
+  let aliases = typedefs.type_alias_map(module.type_aliases)
   module.functions
   |> list.filter_map(fn(definition) {
     let function = definition.definition
     use return_type <- result.try(option.to_result(function.return, Nil))
-    signatures.resolve_function_type(return_type, aliases)
+    typedefs.resolve_function_type(return_type, aliases)
     |> result.replace(function.name)
   })
   |> set.from_list
@@ -5019,18 +5022,6 @@ fn read_and_parse_gleam(
   |> result.map_error(GleamParseError(gleam_path, _))
 }
 
-// What the package's own modules and its dependencies' say about their custom
-// types' record fields.
-fn package_field_index(
-  dep_sources: DependencySources,
-  index: Dict(String, #(String, glance.Module)),
-) -> types.FieldIndex {
-  signatures.merge_field_index(
-    dependency_field_index(dep_sources),
-    build_project_field_index(index),
-  )
-}
-
 // Every custom type and alias the package and its scanned dependencies define;
 // the package's own win where both define one name.
 fn build_type_definitions(
@@ -5046,24 +5037,6 @@ fn build_type_definitions(
       typedefs.merge(acc, typedefs.from_module(module_path, entry.1, targets))
     },
   )
-}
-
-// What every project module says about its custom types' record fields, keyed
-// the same way a dependency's is so the two merge into one package-wide index.
-fn build_project_field_index(
-  index: Dict(String, #(String, glance.Module)),
-) -> types.FieldIndex {
-  dict.fold(index, signatures.empty_field_index(), fn(acc, module_path, entry) {
-    let #(_gleam_path, module) = entry
-    signatures.merge_field_index(
-      acc,
-      signatures.field_index_from_module(
-        module_path,
-        module,
-        signatures.type_alias_map(module.type_aliases),
-      ),
-    )
-  })
 }
 
 // Build a signature registry covering every project module. Used by
@@ -5998,7 +5971,7 @@ type InferBase {
     dependencies: DependencySources,
     dep_files: Dict(String, String),
     knowledge_base: KnowledgeBase,
-    constructors: Dict(#(String, String), List(Option(String))),
+    constructors: types.ConstructorRegistry,
     declared_modules: Set(String),
     sorted: List(String),
     // The project's own lines this run refused, where it is one of several.
@@ -6081,7 +6054,7 @@ fn infer_base(
       dependency_target_variants(index, dep_sources),
     )
   // As in `project_context`: one map for the run, not one per module.
-  let constructors = package_constructors(index, dep_sources, package_targets)
+  let constructors = typedefs.constructors(type_definitions)
 
   // As in `project_context`: read once, for the run and for the baseline.
   let catalog_kb = catalog_knowledge_base(package_root, catalog, scan, reading)
@@ -6893,7 +6866,6 @@ fn census_check_results(
     index:,
     registry:,
     type_info:,
-    dependencies:,
     knowledge_base:,
     ..,
   ) = state
@@ -6913,7 +6885,6 @@ fn census_check_results(
       parsed,
       parsed,
       source_directory,
-      package_field_index(dependencies, index),
       knowledge_base,
       registry,
       type_info,
@@ -7158,10 +7129,6 @@ type ScannedModule {
     // one crosses a package boundary, and a consumer's call to one wires the
     // field from its own argument.
     factories: Dict(#(String, String), types.FactorySignature),
-    // The constructors it defines, by `#(module path, variant)`, with their
-    // ordered field labels. A consumer constructing one positionally routes its
-    // arguments through these.
-    constructors: Dict(#(String, String), List(Option(String))),
     // Whether the two maps above are everything this module's source states, or
     // whether a construction in it waits on another module's declared labels.
     signatures: SignatureState,
@@ -7186,11 +7153,9 @@ type ScannedModule {
     // thing to keep in step with how those entries are selected.
     source_path: String,
     imports: List(String),
-    // What its custom types say about their record fields. Read from the
-    // source the consumer compiled against, for the same reason `updates` is.
-    field_index: types.FieldIndex,
-    // Its custom types and type aliases in full: every variant's fields and
-    // generic parameters.
+    // Its custom types and type aliases in full: every constructor's fields,
+    // labels and generic parameters. Read from the source the consumer
+    // compiled against, for the same reason `updates` is.
     type_definitions: typedefs.TypeRegistry,
     // The targets a definition its public interface may read is kept on
     // alone, so that girard types the interface differently there.
@@ -7237,18 +7202,6 @@ fn dependency_type_definitions(
   }
 }
 
-fn dependency_field_index(sources: DependencySources) -> types.FieldIndex {
-  use acc, _path, scanned <- dict.fold(
-    sources.modules,
-    signatures.empty_field_index(),
-  )
-  case scanned {
-    ParsedModule(field_index:, ..) ->
-      signatures.merge_field_index(acc, field_index)
-    UnreadableModule -> acc
-  }
-}
-
 // The factories the scanned copies export.
 fn dependency_factories(
   sources: DependencySources,
@@ -7256,40 +7209,6 @@ fn dependency_factories(
   use acc, _path, scanned <- dict.fold(sources.modules, dict.new())
   case scanned {
     ParsedModule(factories:, ..) -> dict.merge(acc, factories)
-    UnreadableModule -> acc
-  }
-}
-
-// Every constructor the package can name, keyed by `#(defining module,
-// variant)`: its dependencies' and its own, the package's own winning a clash.
-fn package_constructors(
-  index: Dict(String, #(String, glance.Module)),
-  dep_sources: DependencySources,
-  package_targets: types.PackageTargets,
-) -> Dict(#(String, String), List(Option(String))) {
-  dict.merge(
-    dependency_constructors(dep_sources),
-    dict.fold(index, dict.new(), fn(acc, module_path, entry) {
-      let #(_gleam_path, module) = entry
-      dict.merge(
-        acc,
-        extract.constructor_registry(
-          module_path,
-          module,
-          types.declaration_targets(package_targets),
-        ),
-      )
-    }),
-  )
-}
-
-// The constructors the scanned copies define.
-fn dependency_constructors(
-  sources: DependencySources,
-) -> Dict(#(String, String), List(Option(String))) {
-  use acc, _path, scanned <- dict.fold(sources.modules, dict.new())
-  case scanned {
-    ParsedModule(constructors:, ..) -> dict.merge(acc, constructors)
     UnreadableModule -> acc
   }
 }
@@ -7798,7 +7717,11 @@ fn with_tree_baseline(
       index,
       scan.baseline,
       package_targets,
-      package_constructors(index, scan.baseline, package_targets),
+      typedefs.constructors(build_type_definitions(
+        index,
+        scan.baseline,
+        package_targets,
+      )),
     )
   effects.with_structural_baseline(
     knowledge_base,
@@ -7874,7 +7797,7 @@ fn with_declared_labels(
   parsed: ParsedSources,
 ) -> DependencySources {
   use <- bool.guard(when: !awaits_labels(sources), return: sources)
-  let constructors = dependency_constructors(sources)
+  let constructors = typedefs.constructors(dependency_type_definitions(sources))
   DependencySources(
     modules: dict.map_values(sources.modules, fn(module_path, scanned) {
       case scanned {
@@ -7916,7 +7839,7 @@ fn with_routed_templates(
   scanned: ScannedModule,
   module: glance.Module,
   module_path: String,
-  constructors: Dict(#(String, String), List(Option(String))),
+  constructors: types.ConstructorRegistry,
   package_targets: types.PackageTargets,
 ) -> ScannedModule {
   case scanned {
@@ -7928,7 +7851,7 @@ fn with_routed_templates(
           types.declaration_targets(package_targets),
         )
         |> extract.with_module_path(module_path)
-        |> extract.with_cross_constructors(constructors)
+        |> extract.with_constructors(constructors)
       ParsedModule(
         ..scanned,
         updates: extract.public_update_signatures(
@@ -7963,7 +7886,7 @@ fn with_builders(
   // Folded once for the run by the caller, which reads it too: a builder that
   // constructs another module's record positionally routes its arguments
   // through these labels.
-  constructors: Dict(#(String, String), List(Option(String))),
+  constructors: types.ConstructorRegistry,
 ) -> KnowledgeBase {
   knowledge_base
   |> effects.with_constructors(constructors)
@@ -7988,7 +7911,7 @@ fn with_project_factories(
   knowledge_base: KnowledgeBase,
   index: Dict(String, #(String, glance.Module)),
   package_targets: types.PackageTargets,
-  constructors: Dict(#(String, String), List(Option(String))),
+  constructors: types.ConstructorRegistry,
 ) -> KnowledgeBase {
   let factories = fn(constructors) {
     qualify_by_module(index, fn(module_path, module) {
@@ -8183,6 +8106,12 @@ fn scanned_module(
 ) -> ScannedModule {
   case parsed {
     Ok(module) -> {
+      let type_definitions =
+        typedefs.from_module(
+          module_path,
+          module,
+          types.declaration_targets(package_targets),
+        )
       // The two template readings below each walk this module's imports and
       // constructors; built once here rather than once per reading.
       let context =
@@ -8191,6 +8120,7 @@ fn scanned_module(
           types.declaration_targets(package_targets),
         )
         |> extract.with_module_path(module_path)
+        |> extract.with_constructors(typedefs.constructors(type_definitions))
       ParsedModule(
         functions: module_function_names(module),
         registry: built_registry(module_path, module, package_targets),
@@ -8204,11 +8134,6 @@ fn scanned_module(
           module,
           module_path,
           context,
-          types.declaration_targets(package_targets),
-        ),
-        constructors: extract.constructor_registry(
-          module_path,
-          module,
           types.declaration_targets(package_targets),
         ),
         signatures: case
@@ -8228,16 +8153,7 @@ fn scanned_module(
         ),
         source_path:,
         imports: module_import_paths(module),
-        field_index: signatures.field_index_from_module(
-          module_path,
-          module,
-          signatures.type_alias_map(module.type_aliases),
-        ),
-        type_definitions: typedefs.from_module(
-          module_path,
-          module,
-          types.declaration_targets(package_targets),
-        ),
+        type_definitions:,
         target_variants: interface_target_variants(module),
         pairs: public_pairs(module),
         gated: public_gated(module),

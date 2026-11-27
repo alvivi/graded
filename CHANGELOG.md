@@ -5,6 +5,18 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- A positional construction of a type defined once per target with `@target`
+  reads the fields of the definition built on the targets of the body that
+  writes it, in a package naming no target too: `check app.main : []` over a
+  JavaScript-only `main` building `Box(quiet, loud)` and calling `box.run()`
+  passed where the JavaScript definition puts `loud` in `run`, and now fails.
+  Imported constructors, factory and update functions, and a field `check`'s
+  construction sites read their fields the same way.
+
 ## [0.24.0] - 2026-11-27
 
 ### Added
