@@ -104,6 +104,29 @@ pub fn is_upper_initial(name: String) -> Bool {
 //
 // What a value's type is, as girard read it or a definition states it.
 
+// A type as a definition's field states it, or as girard inferred it, with
+// every name resolved.
+pub type TypeExpr {
+  // A nominal type: a prelude type (module `gleam`), a custom type or an
+  // alias, by the module that defines it.
+  NamedExpr(module: String, name: String, arguments: List(TypeExpr))
+  FnExpr(parameters: List(TypeExpr), return: TypeExpr)
+  TupleExpr(elements: List(TypeExpr))
+  // One of the enclosing definition's generic parameters.
+  ParamExpr(name: String)
+  // A type variable girard left open, by its id in `namespace`.
+  VarExpr(namespace: VarNamespace, id: Int)
+  // A name nothing in reach places: no definition, no import, no prelude type.
+  UnresolvedExpr
+}
+
+// Where a girard type variable's id is read. A variable a scheme quantifies
+// is apart from every instance a reference makes of it.
+pub type VarNamespace {
+  InstanceVariable(reading: Reading)
+  SchemeVariable(reading: Reading)
+}
+
 // One girard run's reading of one module. girard numbers type variables
 // afresh per module and per run, so a variable's id means something only
 // beside the reading that recorded it.
