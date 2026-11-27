@@ -62,6 +62,10 @@ pub type TypeInfo {
     // types, where more than one declared target was read. Empty where one
     // was: the merged types then stand for every target.
     by_target: Dict(String, List(TargetTypes)),
+    // module path -> the merged reading's schemes, by definition span.
+    schemes: Dict(String, Dict(#(Int, Int), girard.Scheme)),
+    // module path -> which run recorded what in the merged reading.
+    runs: Dict(String, Runs),
   )
 }
 
@@ -71,6 +75,7 @@ pub type TargetTypes {
   TargetTypes(
     target: String,
     expressions: Dict(#(Int, Int), Type),
+    schemes: Dict(#(Int, Int), girard.Scheme),
     dropped: Holes,
   )
 }
@@ -245,6 +250,40 @@ pub fn span_types(result: girard.ModuleResult) -> Dict(#(Int, Int), Type) {
   })
 }
 
+// The generalized type girard gave every top-level function and constant of
+// one module's annotation result, by the span of the definition the run kept.
+pub fn span_schemes(
+  result: girard.ModuleResult,
+  module: glance.Module,
+  target: girard.Target,
+) -> Dict(#(Int, Int), girard.Scheme) {
+  let spans =
+    dict.from_list(list.append(
+      kept_spans(module.functions, fn(f) { #(f.name, f.location) }, target),
+      kept_spans(module.constants, fn(c) { #(c.name, c.location) }, target),
+    ))
+  list.append(result.annotated.functions, result.annotated.constants)
+  |> list.fold(dict.new(), fn(acc, entry) {
+    case dict.get(spans, entry.0) {
+      Ok(span) -> dict.insert(acc, span, entry.1)
+      Error(Nil) -> acc
+    }
+  })
+}
+
+// The name and span of each of `definitions` the run's target keeps: one per
+// name, since Gleam admits one on-target definition per name.
+fn kept_spans(
+  definitions: List(glance.Definition(a)),
+  named: fn(a) -> #(String, glance.Span),
+  target: girard.Target,
+) -> List(#(String, #(Int, Int))) {
+  use definition <- list.filter_map(definitions)
+  use <- bool.guard(!kept_on_target(definition, target), Error(Nil))
+  let #(name, location) = named(definition.definition)
+  Ok(#(name, span_of(location)))
+}
+
 // The empty type index — every lookup misses, so the checker behaves exactly
 // as it did before girard. Used when type inference is unavailable.
 pub fn none() -> TypeInfo {
@@ -255,6 +294,8 @@ pub fn none() -> TypeInfo {
     [],
     set.new(),
     set.new(),
+    dict.new(),
+    dict.new(),
     dict.new(),
   )
 }
@@ -278,6 +319,25 @@ pub fn from_modules(
     absent:,
     unfilled:,
     by_target: dict.new(),
+    schemes: dict.new(),
+    runs: dict.new(),
+  )
+}
+
+// The index with each module's merged reading's schemes, and the runs that
+// recorded its entries.
+pub fn with_schemes(
+  info: TypeInfo,
+  readings: List(#(String, ModuleReading)),
+) -> TypeInfo {
+  TypeInfo(
+    ..info,
+    schemes: dict.from_list(
+      list.map(readings, fn(entry) { #(entry.0, { entry.1 }.schemes) }),
+    ),
+    runs: dict.from_list(
+      list.map(readings, fn(entry) { #(entry.0, { entry.1 }.runs) }),
+    ),
   )
 }
 
@@ -349,7 +409,30 @@ pub type ModuleReading {
     // Each declared target's own reading of the expression types, where more
     // than one was read; empty where `expressions` stands for every target.
     by_target: List(TargetTypes),
+    // The generalized type of every top-level function and constant typed,
+    // by the definition's span.
+    schemes: Dict(#(Int, Int), girard.Scheme),
+    // Which run recorded what.
+    runs: Runs,
   )
+}
+
+// The runs a reading holds the entries of: the module, the target of the run
+// read whole, and each run that filled the definitions it left out, beside
+// the holes it filled. girard numbers type variables afresh per module and
+// per run, so an entry is read beside the run that recorded it.
+pub type Runs {
+  Runs(module: String, primary: String, filled: List(#(String, Holes)))
+}
+
+// One type girard recorded, beside the reading that recorded it.
+pub type ReadType {
+  ReadType(reading: types.Reading, type_: Type)
+}
+
+// One generalized type girard published, beside the reading that inferred it.
+pub type ReadScheme {
+  ReadScheme(reading: types.Reading, scheme: girard.Scheme)
 }
 
 // girard's whole reading of one module. A module girard never saw yields the
@@ -363,13 +446,22 @@ pub fn reading_for_module(
     fn_typed: fn_typed_for_module(info, module_path),
     evidence: evidence_for_module(info, module_path),
     by_target: dict.get(info.by_target, module_path) |> result.unwrap([]),
+    schemes: dict.get(info.schemes, module_path) |> result.unwrap(dict.new()),
+    runs: dict.get(info.runs, module_path) |> result.unwrap(Runs("", "", [])),
   )
 }
 
 // The empty reading — girard said nothing about this module. Used where type
 // inference is unavailable, and by every test that drives the checker untyped.
 pub fn no_reading() -> ModuleReading {
-  ModuleReading(dict.new(), dict.new(), no_evidence(), [])
+  ModuleReading(
+    dict.new(),
+    dict.new(),
+    no_evidence(),
+    [],
+    dict.new(),
+    Runs("", "", []),
+  )
 }
 
 // The type every target that compiles the span gave the expression there, one
@@ -380,12 +472,23 @@ pub fn types_at(
   start: Int,
   end: Int,
 ) -> List(Option(Type)) {
+  read_types_at(reading, start, end)
+  |> list.map(option.map(_, fn(read) { read.type_ }))
+}
+
+// `types_at`, each type beside the reading that recorded it.
+pub fn read_types_at(
+  reading: ModuleReading,
+  start: Int,
+  end: Int,
+) -> List(Option(ReadType)) {
   case reading.by_target {
-    [] -> [type_at(reading.expressions, start, end)]
+    [] -> [read_type_at(reading, start, end)]
     readings ->
       list.filter_map(readings, fn(target) {
+        let identity = types.Reading(reading.runs.module, target.target)
         case dict.get(target.expressions, #(start, end)) {
-          Ok(type_) -> Ok(Some(type_))
+          Ok(type_) -> Ok(Some(ReadType(identity, type_)))
           Error(Nil) ->
             case inside_a_hole(#(start, end), target.dropped) {
               True -> Error(Nil)
@@ -394,6 +497,38 @@ pub fn types_at(
         }
       })
   }
+}
+
+// The merged reading's type at a span, beside the run that recorded it.
+pub fn read_type_at(
+  reading: ModuleReading,
+  start: Int,
+  end: Int,
+) -> Option(ReadType) {
+  type_at(reading.expressions, start, end)
+  |> option.map(ReadType(run_at(reading.runs, #(start, end)), _))
+}
+
+// The merged reading's scheme for the definition spanning `#(start, end)`,
+// beside the run that inferred it.
+pub fn read_scheme_at(
+  reading: ModuleReading,
+  start: Int,
+  end: Int,
+) -> Option(ReadScheme) {
+  dict.get(reading.schemes, #(start, end))
+  |> option.from_result
+  |> option.map(ReadScheme(run_at(reading.runs, #(start, end)), _))
+}
+
+// The reading that recorded an entry at `span`: the run that filled the hole
+// it lies in, the primary run elsewhere.
+fn run_at(runs: Runs, span: #(Int, Int)) -> types.Reading {
+  let target =
+    list.find(runs.filled, fn(run) { inside_a_hole(span, run.1) })
+    |> result.map(fn(run) { run.0 })
+    |> result.unwrap(runs.primary)
+  types.Reading(runs.module, target)
 }
 
 // The merge
@@ -432,6 +567,13 @@ pub fn merge_readings(
   let secondary_evidence = secondary.evidence
   ModuleReading(
     expressions: fill(primary.expressions, secondary.expressions, holes),
+    schemes: fill(primary.schemes, secondary.schemes, holes),
+    runs: Runs(
+      ..primary.runs,
+      filled: list.append(primary.runs.filled, [
+        #(secondary.runs.primary, holes),
+      ]),
+    ),
     fn_typed: fill_fn_typed(
       primary.fn_typed,
       secondary.fn_typed,

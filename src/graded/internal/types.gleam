@@ -100,6 +100,17 @@ pub fn is_upper_initial(name: String) -> Bool {
   }
 }
 
+// Types
+//
+// What a value's type is, as girard read it or a definition states it.
+
+// One girard run's reading of one module. girard numbers type variables
+// afresh per module and per run, so a variable's id means something only
+// beside the reading that recorded it.
+pub type Reading {
+  Reading(module: String, target: String)
+}
+
 // Effect sets
 //
 // The ground effect representation — sets of string labels ordered by subset

@@ -1047,6 +1047,7 @@ fn girard_reading(module: glance.Module) -> typeinfo.ModuleReading {
     Ok(annotated) -> {
       let result = girard.ModuleResult(annotated:, skipped: [])
       typeinfo.ModuleReading(
+        ..typeinfo.no_reading(),
         expressions: typeinfo.span_types(result),
         fn_typed: girard_fn_typed_for(module),
         evidence: typeinfo.evidence_of(
@@ -7416,6 +7417,7 @@ fn resolved_accesses(
 ) -> fn(List(types.FieldCall)) -> typeinfo.ModuleReading {
   fn(calls: List(types.FieldCall)) {
     typeinfo.ModuleReading(
+      ..typeinfo.no_reading(),
       expressions: dict.new(),
       fn_typed: dict.new(),
       evidence: typeinfo.ModuleEvidence(
@@ -7444,6 +7446,7 @@ fn skipped_target(_calls: List(types.FieldCall)) -> typeinfo.ModuleReading {
     list.find(module.functions, fn(def) { def.definition.name == "target" })
   let location = { definition.definition }.location
   typeinfo.ModuleReading(
+    ..typeinfo.no_reading(),
     expressions: dict.new(),
     fn_typed: dict.new(),
     evidence: typeinfo.ModuleEvidence(
@@ -7642,6 +7645,7 @@ pub fn a_dropped_definition_settles_nothing_test() {
   let split =
     split_shadowed(shadowing_body, "m", fn(_calls) {
       typeinfo.ModuleReading(
+        ..typeinfo.no_reading(),
         expressions: dict.new(),
         fn_typed: dict.new(),
         evidence: typeinfo.ModuleEvidence(
