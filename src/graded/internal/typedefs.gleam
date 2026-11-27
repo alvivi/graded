@@ -16,24 +16,84 @@ import gleam/option.{None, Some}
 import gleam/result
 import gleam/set.{type Set}
 import graded/internal/extract
+import graded/internal/typeinfo
+import graded/internal/types.{
+  type TypeExpr, FnExpr, InstanceVariable, NamedExpr, ParamExpr, SchemeVariable,
+  TupleExpr, UnresolvedExpr, VarExpr,
+}
 
-// Type expressions
+// girard's types
 //
-// A type as a definition's field states it, or as girard inferred it, with
-// every name resolved.
+// A type girard recorded or generalized, read as a type expression with each
+// variable in the namespace of the reading behind it.
 
-pub type TypeExpr {
-  // A nominal type: a prelude type (module `gleam`), a custom type or an
-  // alias, by the module that defines it.
-  NamedExpr(module: String, name: String, arguments: List(TypeExpr))
-  FnExpr(parameters: List(TypeExpr), return: TypeExpr)
-  TupleExpr(elements: List(TypeExpr))
-  // One of the enclosing definition's generic parameters.
-  ParamExpr(name: String)
-  // A type variable girard left open.
-  VarExpr(id: Int)
-  // A name nothing in reach places: no definition, no import, no prelude type.
-  UnresolvedExpr
+// girard's type at a span, its variables those of the reading that recorded
+// it.
+pub fn from_girard(read: typeinfo.ReadType) -> TypeExpr {
+  converted(read.type_, fn(id) { VarExpr(InstanceVariable(read.reading), id) })
+}
+
+// A generalized type, the variables it quantifies apart from every instance a
+// reference makes of them.
+pub fn from_scheme(read: typeinfo.ReadScheme) -> TypeExpr {
+  let quantified = set.from_list(read.scheme.vars)
+  converted(read.scheme.type_, fn(id) {
+    case set.contains(quantified, id) {
+      True -> VarExpr(SchemeVariable(read.reading), id)
+      False -> VarExpr(InstanceVariable(read.reading), id)
+    }
+  })
+}
+
+fn converted(type_: girard.Type, variable: fn(Int) -> TypeExpr) -> TypeExpr {
+  case type_ {
+    girard.Named(module:, name:, arguments:) ->
+      NamedExpr(
+        module:,
+        name:,
+        arguments: list.map(arguments, converted(_, variable)),
+      )
+    girard.Fn(arguments:, return:) ->
+      FnExpr(
+        list.map(arguments, converted(_, variable)),
+        converted(return, variable),
+      )
+    girard.Tuple(elements:) ->
+      TupleExpr(list.map(elements, converted(_, variable)))
+    girard.Var(id:) -> variable(id)
+  }
+}
+
+// `types`, a definition's field types, with its generic `parameters` read as
+// the nominal type's `arguments`, in order. `Error(Nil)` where the counts
+// differ.
+pub fn instantiate(
+  types: List(TypeExpr),
+  parameters: List(String),
+  arguments: List(TypeExpr),
+) -> Result(List(TypeExpr), Nil) {
+  use pairs <- result.map(list.strict_zip(parameters, arguments))
+  let bound = dict.from_list(pairs)
+  list.map(types, substituted(_, bound))
+}
+
+fn substituted(type_: TypeExpr, bound: Dict(String, TypeExpr)) -> TypeExpr {
+  case type_ {
+    ParamExpr(name:) -> dict.get(bound, name) |> result.unwrap(type_)
+    NamedExpr(module:, name:, arguments:) ->
+      NamedExpr(
+        module:,
+        name:,
+        arguments: list.map(arguments, substituted(_, bound)),
+      )
+    FnExpr(parameters:, return:) ->
+      FnExpr(
+        list.map(parameters, substituted(_, bound)),
+        substituted(return, bound),
+      )
+    TupleExpr(elements:) -> TupleExpr(list.map(elements, substituted(_, bound)))
+    VarExpr(..) | UnresolvedExpr -> type_
+  }
 }
 
 // Definitions

@@ -65,7 +65,7 @@ pub type ParameterInfo {
     // The declared type, resolved in the defining module's scope, where the
     // signature was read from source with one. What tells a parameter that
     // holds functions from one that is a function, through any alias.
-    annotation: Option(typedefs.TypeExpr),
+    annotation: Option(types.TypeExpr),
   )
 }
 
