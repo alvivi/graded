@@ -1090,6 +1090,14 @@ With `@target(erlang) import louder as chosen` beside
 targets is read on each, and one naming neither reads the Erlang import, save in
 a body `@target` keeps to JavaScript.
 
+A custom type `@target` defines once per target is read the same way. A
+positional construction such as `Box(quiet, loud)`, an imported constructor, a
+factory or update function, and a field `check`'s construction site read the
+fields of the definition built on the targets of the body that writes them: a
+package naming both targets reads each target's definition on that target, and
+one naming neither reads the Erlang definition, save in a body `@target` keeps
+to JavaScript.
+
 The type inference follows a `@target` attribute to its own target rather than to
 the package's. It runs once per target some function in your source is gated to —
 `gleam.toml`'s reading picks the first — and each definition is typed on the run
