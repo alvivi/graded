@@ -2693,11 +2693,14 @@ fn module_import_context(
   let targets = types.declaration_targets(package_targets)
   // The module's own constructors over the package's, read from the module
   // itself whatever the knowledge base holds.
-  let constructors =
-    types.merge_constructors(
-      effects.constructors(knowledge_base),
-      typedefs.constructors(typedefs.from_module(module_path, module, targets)),
-    )
+  let constructors = case module.custom_types {
+    [] -> effects.constructors(knowledge_base)
+    [_, ..] ->
+      types.merge_constructors(
+        effects.constructors(knowledge_base),
+        typedefs.constructors(typedefs.from_module(module_path, module, targets)),
+      )
+  }
   extract.build_import_context_on(module, targets)
   |> extract.with_module_path(module_path)
   |> extract.with_package_targets(package_targets)
@@ -2716,10 +2719,6 @@ fn module_import_context(
   |> extract.with_cross_factories(effects.factories(knowledge_base))
   |> extract.with_cross_updates(effects.updates(knowledge_base))
   |> extract.with_constructors(constructors)
-  |> extract.with_fn_typed_fields(signatures.fn_typed_fields_from_module(
-    module,
-    typedefs.type_alias_map(module.type_aliases),
-  ))
 }
 
 // Lift a record field wired to an inline closure into an effect *operator*,
@@ -12762,16 +12761,24 @@ pub fn polymorphic_field_effect() -> types.TypeFieldEffect {
   types.TypeFieldEffect(TVar(self_field_marker), [], None, types.Inferred)
 }
 
-// Whether a field of a same-module custom type is `fn`-typed. The registry is
-// keyed by `#(type_name, field)`; a `""` type name (syntactic-only receiver
-// type) can't be matched against a concrete type, so it never reports `fn`-typed
-// — the conservative `[Unknown]` still wins there.
+// Whether a labelled field of a same-module custom type is `fn`-typed, as the
+// definition built on the body's targets states it. A `""` type name
+// (syntactic-only receiver type) can't be matched against a concrete type, so
+// it never reports `fn`-typed — the conservative `[Unknown]` still wins there.
 fn is_fn_typed_field(
   context: ImportContext,
   type_name: String,
   field: String,
 ) -> Bool {
-  type_name != "" && set.contains(context.fn_typed_fields, #(type_name, field))
+  use constructor <- list.any(types.type_constructors_on(
+    context.constructors,
+    context.module_path,
+    type_name,
+    context.targets,
+  ))
+  use constructor_field <- list.any(constructor.fields)
+  constructor_field.label == Some(field)
+  && option.is_some(constructor_field.callable)
 }
 
 // Whether an effect-variable name is a *field-effect* variable — a `recv.field`

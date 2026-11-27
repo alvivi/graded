@@ -185,32 +185,15 @@ pub fn evidence_of(
   )
 }
 
-// The span of the definition named `name` that the run's target keeps. Gleam
-// admits one on-target definition per name, so the first match is the only one;
-// a name matching none — girard named a definition this module does not declare
-// — answers `Error(Nil)` and the skip stays unlocated.
+// The span of the definition named `name` that the run's target keeps; a name
+// matching none — girard named a definition this module does not declare —
+// answers `Error(Nil)` and the skip stays unlocated.
 fn locate_definition(
   module: glance.Module,
   target: girard.Target,
   name: String,
 ) -> Result(#(Int, Int), Nil) {
-  case
-    list.find(module.functions, fn(definition) {
-      definition.definition.name == name && kept_on_target(definition, target)
-    })
-  {
-    Ok(definition) -> Ok(span_of(definition.definition.location))
-    Error(Nil) ->
-      case
-        list.find(module.constants, fn(definition) {
-          definition.definition.name == name
-          && kept_on_target(definition, target)
-        })
-      {
-        Ok(definition) -> Ok(span_of(definition.definition.location))
-        Error(Nil) -> Error(Nil)
-      }
-  }
+  dict.get(kept_definitions(module, target), name)
 }
 
 // Whether the run's target compiles this definition — girard's own `@target`
@@ -257,11 +240,7 @@ pub fn span_schemes(
   module: glance.Module,
   target: girard.Target,
 ) -> Dict(#(Int, Int), girard.Scheme) {
-  let spans =
-    dict.from_list(list.append(
-      kept_spans(module.functions, fn(f) { #(f.name, f.location) }, target),
-      kept_spans(module.constants, fn(c) { #(c.name, c.location) }, target),
-    ))
+  let spans = kept_definitions(module, target)
   list.append(result.annotated.functions, result.annotated.constants)
   |> list.fold(dict.new(), fn(acc, entry) {
     case dict.get(spans, entry.0) {
@@ -271,8 +250,18 @@ pub fn span_schemes(
   })
 }
 
-// The name and span of each of `definitions` the run's target keeps: one per
-// name, since Gleam admits one on-target definition per name.
+// The span of every function and constant the run's target keeps, by name:
+// Gleam admits one on-target definition per name.
+pub fn kept_definitions(
+  module: glance.Module,
+  target: girard.Target,
+) -> Dict(String, #(Int, Int)) {
+  dict.from_list(list.append(
+    kept_spans(module.functions, fn(f) { #(f.name, f.location) }, target),
+    kept_spans(module.constants, fn(c) { #(c.name, c.location) }, target),
+  ))
+}
+
 fn kept_spans(
   definitions: List(glance.Definition(a)),
   named: fn(a) -> #(String, glance.Span),
@@ -425,6 +414,8 @@ pub type Runs {
   Runs(module: String, primary: String, filled: List(#(String, Holes)))
 }
 
+const no_runs = Runs("", "", [])
+
 // One type girard recorded, beside the reading that recorded it.
 pub type ReadType {
   ReadType(reading: types.Reading, type_: Type)
@@ -447,21 +438,14 @@ pub fn reading_for_module(
     evidence: evidence_for_module(info, module_path),
     by_target: dict.get(info.by_target, module_path) |> result.unwrap([]),
     schemes: dict.get(info.schemes, module_path) |> result.unwrap(dict.new()),
-    runs: dict.get(info.runs, module_path) |> result.unwrap(Runs("", "", [])),
+    runs: dict.get(info.runs, module_path) |> result.unwrap(no_runs),
   )
 }
 
 // The empty reading — girard said nothing about this module. Used where type
 // inference is unavailable, and by every test that drives the checker untyped.
 pub fn no_reading() -> ModuleReading {
-  ModuleReading(
-    dict.new(),
-    dict.new(),
-    no_evidence(),
-    [],
-    dict.new(),
-    Runs("", "", []),
-  )
+  ModuleReading(dict.new(), dict.new(), no_evidence(), [], dict.new(), no_runs)
 }
 
 // The type every target that compiles the span gave the expression there, one

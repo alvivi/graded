@@ -83,49 +83,6 @@ pub fn apply2(f: fn(Int) -> Int, g: fn(Int) -> Int, x: Int) -> Int {
   |> should.equal(["f", "g"])
 }
 
-pub fn glance_detects_fn_typed_record_field_test() {
-  let source =
-    "
-pub type Runner {
-  Runner(run: fn() -> Nil, name: String)
-}
-"
-  let assert Ok(module) = glance.module(source)
-  signatures.fn_typed_fields_from_module(module, alias_map_of(module))
-  |> should.equal(set.from_list([#("Runner", "run")]))
-}
-
-pub fn glance_detects_fn_typed_field_via_alias_test() {
-  // A field declared through a module-local function alias (`run: Action` with
-  // `type Action = fn() -> Nil`) is callable, so it is recorded — the alias is
-  // chased through the module's own alias map, as a parameter's is.
-  let source =
-    "
-pub type Action = fn() -> Nil
-
-pub type Runner {
-  Runner(run: Action)
-}
-"
-  let assert Ok(module) = glance.module(source)
-  signatures.fn_typed_fields_from_module(module, alias_map_of(module))
-  |> should.equal(set.from_list([#("Runner", "run")]))
-}
-
-pub fn glance_skips_unlabelled_fn_typed_field_test() {
-  // An unlabelled `fn`-typed field can't be reached by a `record.field(..)`
-  // call, so it isn't recorded.
-  let source =
-    "
-pub type Wrapped {
-  Wrapped(fn() -> Nil)
-}
-"
-  let assert Ok(module) = glance.module(source)
-  signatures.fn_typed_fields_from_module(module, alias_map_of(module))
-  |> should.equal(set.new())
-}
-
 // Callable-field signatures
 //
 // The shape a field `check` measures a construction site against: the field's
@@ -142,20 +99,12 @@ fn constructors_of(source: String) -> List(types.Constructor) {
 
 fn callable_fields(
   source: String,
-) -> dict.Dict(#(String, String, String, String), types.CallableFieldSignature) {
+) -> dict.Dict(#(String, String), types.CallableFieldSignature) {
   list.flat_map(constructors_of(source), fn(constructor) {
     list.filter_map(constructor.fields, fn(field) {
       case field.label, field.callable {
         Some(label), Some(signature) ->
-          Ok(#(
-            #(
-              constructor.module,
-              constructor.type_name,
-              constructor.name,
-              label,
-            ),
-            signature,
-          ))
+          Ok(#(#(constructor.name, label), signature))
         _, _ -> Error(Nil)
       }
     })
@@ -174,7 +123,7 @@ pub type Handler {
   |> should.equal(
     dict.from_list([
       #(
-        #("app", "Handler", "Handler", "run"),
+        #("Handler", "run"),
         types.CallableFieldSignature(arity: 1, callbacks: []),
       ),
     ]),
@@ -195,7 +144,7 @@ pub type Handler {
   |> should.equal(
     dict.from_list([
       #(
-        #("app", "Handler", "Handler", "run"),
+        #("Handler", "run"),
         types.CallableFieldSignature(arity: 1, callbacks: [#(0, [1])]),
       ),
     ]),
@@ -216,11 +165,11 @@ pub type Handler {
   |> should.equal(
     dict.from_list([
       #(
-        #("app", "Handler", "Simple", "run"),
+        #("Simple", "run"),
         types.CallableFieldSignature(arity: 0, callbacks: []),
       ),
       #(
-        #("app", "Handler", "Detailed", "run"),
+        #("Detailed", "run"),
         types.CallableFieldSignature(arity: 2, callbacks: []),
       ),
     ]),
@@ -257,7 +206,7 @@ pub type Handler {
   |> should.equal(
     dict.from_list([
       #(
-        #("app", "Handler", "Handler", "run"),
+        #("Handler", "run"),
         types.CallableFieldSignature(arity: 1, callbacks: []),
       ),
     ]),
