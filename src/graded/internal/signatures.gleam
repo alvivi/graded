@@ -404,7 +404,7 @@ pub fn from_glance_module_on(
   module: Module,
   targets: Set(String),
 ) -> SignatureRegistry {
-  let alias_map = type_alias_map(module.type_aliases)
+  let alias_map = typedefs.type_alias_map(module.type_aliases)
   let scope = case extract.binds_an_import_name_per_target(module) {
     False -> {
       let scope = typedefs.module_scope_on(module_path, module, targets)
@@ -508,11 +508,11 @@ fn parameter_infos(
     let resolved =
       param.type_
       |> option.then(fn(type_) {
-        resolve_function_type(type_, alias_map) |> option.from_result
+        typedefs.resolve_function_type(type_, alias_map) |> option.from_result
       })
     let callback_positions = case resolved {
       Some(FunctionType(_, param_types, _)) ->
-        fn_typed_argument_positions(param_types, alias_map)
+        typedefs.fn_typed_argument_positions(param_types, alias_map)
       _ -> []
     }
     ParameterInfo(
@@ -529,69 +529,6 @@ fn parameter_infos(
       },
     )
   })
-}
-
-// Module-local type aliases as a raw `name → aliased type` map, the input every
-// alias-aware reading resolves against.
-//
-// A name `@target` defines once per target as different types is left out, so
-// it reads as no alias.
-pub fn type_alias_map(
-  aliases: List(Definition(glance.TypeAlias)),
-) -> Dict(String, glance.Type) {
-  let #(map, unsettled) =
-    list.fold(aliases, #(dict.new(), set.new()), fn(acc, definition) {
-      let #(map, unsettled) = acc
-      let glance.TypeAlias(name:, aliased:, ..) = definition.definition
-      case dict.get(map, name) {
-        Ok(earlier) ->
-          case same_type(earlier, aliased) {
-            True -> acc
-            False -> #(map, set.insert(unsettled, name))
-          }
-        Error(Nil) -> #(dict.insert(map, name, aliased), unsettled)
-      }
-    })
-  dict.drop(map, set.to_list(unsettled))
-}
-
-// Whether two written types are the same, wherever each is written.
-pub fn same_type(left: glance.Type, right: glance.Type) -> Bool {
-  case left, right {
-    glance.NamedType(name:, module:, parameters:, ..),
-      glance.NamedType(
-        name: other_name,
-        module: other_module,
-        parameters: other_parameters,
-        ..,
-      )
-    ->
-      name == other_name
-      && module == other_module
-      && same_types(parameters, other_parameters)
-    glance.TupleType(elements:, ..), glance.TupleType(elements: other, ..) ->
-      same_types(elements, other)
-    glance.FunctionType(parameters:, return:, ..),
-      glance.FunctionType(
-        parameters: other_parameters,
-        return: other_return,
-        ..,
-      )
-    ->
-      same_types(parameters, other_parameters)
-      && same_type(return, other_return)
-    glance.VariableType(name:, ..), glance.VariableType(name: other, ..)
-    | glance.HoleType(name:, ..), glance.HoleType(name: other, ..)
-    -> name == other
-    _, _ -> False
-  }
-}
-
-fn same_types(left: List(glance.Type), right: List(glance.Type)) -> Bool {
-  case list.strict_zip(left, right) {
-    Ok(pairs) -> list.all(pairs, fn(pair) { same_type(pair.0, pair.1) })
-    Error(Nil) -> False
-  }
 }
 
 // Function-typed *record fields* of a module's custom types, keyed by
@@ -614,106 +551,6 @@ pub fn fn_typed_fields_from_module(
     |> list.filter_map(labelled_fn_field(type_name, _, alias_map))
   })
   |> set.from_list()
-}
-
-// The callable record fields of a module's custom types, keyed by
-// `#(module, type_name, variant, field)` and carrying the shape a field
-// `check` measures a construction site against. Qualified by the module that
-// *defines* the type, the same rule a field `assume` line is keyed by, so a
-// package-wide pass never confuses same-named types from two modules.
-//
-// Per variant rather than per type: Gleam lets two variants give one label
-// different types — a different arity, different callback positions, or
-// callable in one variant and not the other — and a site is always one
-// variant's constructor.
-pub fn field_index_from_module(
-  module_path: String,
-  module: Module,
-  alias_map: Dict(String, glance.Type),
-) -> types.FieldIndex {
-  list.fold(module.custom_types, empty_field_index(), fn(acc, definition) {
-    let type_name = definition.definition.name
-    list.fold(definition.definition.variants, acc, fn(acc, variant) {
-      let labels =
-        variant.fields
-        |> list.filter_map(field_label)
-        |> list.map(fn(label) { #(module_path, type_name, label) })
-        |> set.from_list()
-      let callable =
-        variant.fields
-        |> list.filter_map(callable_field_signature(_, alias_map))
-        |> list.map(fn(entry) {
-          let #(label, signature) = entry
-          #(#(module_path, type_name, variant.name, label), signature)
-        })
-        |> dict.from_list()
-      types.FieldIndex(
-        labels: set.union(acc.labels, labels),
-        callable: dict.merge(acc.callable, callable),
-        variant_types: dict.insert(
-          acc.variant_types,
-          #(module_path, variant.name),
-          type_name,
-        ),
-      )
-    })
-  })
-}
-
-// An index over no module at all — the fold's seed and the empty merge.
-pub fn empty_field_index() -> types.FieldIndex {
-  types.FieldIndex(
-    labels: set.new(),
-    callable: dict.new(),
-    variant_types: dict.new(),
-  )
-}
-
-// Combine two field indexes; the right one wins on a repeated key, the same
-// way the signature registry's merge resolves one.
-pub fn merge_field_index(
-  left: types.FieldIndex,
-  right: types.FieldIndex,
-) -> types.FieldIndex {
-  types.FieldIndex(
-    labels: set.union(left.labels, right.labels),
-    callable: dict.merge(left.callable, right.callable),
-    variant_types: dict.merge(left.variant_types, right.variant_types),
-  )
-}
-
-// A labelled field's label; `Error(Nil)` for an unlabelled one, which no
-// `record.field(..)` call can reach.
-fn field_label(field: glance.VariantField) -> Result(String, Nil) {
-  case field {
-    glance.LabelledVariantField(label:, ..) -> Ok(label)
-    glance.UnlabelledVariantField(..) -> Error(Nil)
-  }
-}
-
-// One labelled field's callable shape, `Error(Nil)` for an unlabelled or
-// non-callable field. The arity is the field's own parameter count, which is
-// what an inline closure wired into it is abstracted over.
-fn callable_field_signature(
-  field: glance.VariantField,
-  alias_map: Dict(String, glance.Type),
-) -> Result(#(String, types.CallableFieldSignature), Nil) {
-  use #(item, label) <- result.try(case field {
-    glance.LabelledVariantField(item:, label:) -> Ok(#(item, label))
-    glance.UnlabelledVariantField(..) -> Error(Nil)
-  })
-  use resolved <- result.try(resolve_function_type(item, alias_map))
-  case resolved {
-    FunctionType(_, param_types, _) ->
-      Ok(#(
-        label,
-        types.CallableFieldSignature(
-          arity: list.length(param_types),
-          callbacks: callback_shape(param_types, alias_map),
-        ),
-      ))
-    _ -> Error(Nil)
-  }
 }
 
 // A `#(type_name, label)` entry for a labelled, callable field; `Error(Nil)`
@@ -749,7 +586,7 @@ pub fn is_fn_typed(
   type_: glance.Type,
   alias_map: Dict(String, glance.Type),
 ) -> Bool {
-  resolve_function_type(type_, alias_map) |> result.is_ok
+  typedefs.resolve_function_type(type_, alias_map) |> result.is_ok
 }
 
 // In-body names of a function's callback parameters, in declaration order.
@@ -819,77 +656,14 @@ pub fn operator_param_shapes(
   |> list.filter_map(fn(param) {
     use name <- result.try(option.to_result(assignment_name(param.name), Nil))
     use type_ <- result.try(option.to_result(param.type_, Nil))
-    use resolved <- result.try(resolve_function_type(type_, alias_map))
+    use resolved <- result.try(typedefs.resolve_function_type(type_, alias_map))
     case resolved {
       FunctionType(_, param_types, _) ->
-        Ok(#(name, callback_shape(param_types, alias_map)))
+        Ok(#(name, typedefs.callback_shape(param_types, alias_map)))
       _ -> Error(Nil)
     }
   })
   |> dict.from_list()
-}
-
-// One operator parameter's callback shape: each function-typed argument's
-// index paired with that argument's own callback positions. Every layer is
-// resolved through `alias_map`, each layer exactly once.
-fn callback_shape(
-  param_types: List(glance.Type),
-  alias_map: Dict(String, glance.Type),
-) -> List(#(Int, List(Int))) {
-  fn_typed_arguments(param_types, alias_map)
-  |> list.map(fn(pair) {
-    let #(index, resolved) = pair
-    case resolved {
-      FunctionType(_, inner, _) -> #(
-        index,
-        fn_typed_argument_positions(inner, alias_map),
-      )
-      _ -> #(index, [])
-    }
-  })
-}
-
-// Resolve a type to its underlying function type, following module-local type
-// aliases transitively (cycle-guarded). Returns the `fn(...)` type itself — not
-// a name — so an operator-shaped alias keeps its callback positions. `Error(Nil)`
-// when the type is not (transitively) a function. A producer whose return type
-// resolves here *returns a function*, so the effect of calling that function is
-// worth recording — even when it isn't operator-shaped (takes no callback).
-pub fn resolve_function_type(
-  type_: glance.Type,
-  alias_map: Dict(String, glance.Type),
-) -> Result(glance.Type, Nil) {
-  case resolve_alias(type_, alias_map) {
-    FunctionType(..) as resolved -> Ok(resolved)
-    _ -> Error(Nil)
-  }
-}
-
-// What a type spells once module-local aliases are followed as far as they go.
-// A type that names no alias is its own answer, and so is the alias a cycle
-// closes on — so every caller reads the chain's end without a `Result` for
-// "went nowhere", which is not a failure.
-fn resolve_alias(
-  type_: glance.Type,
-  alias_map: Dict(String, glance.Type),
-) -> glance.Type {
-  resolve_alias_seen(type_, alias_map, set.new())
-}
-
-fn resolve_alias_seen(
-  type_: glance.Type,
-  alias_map: Dict(String, glance.Type),
-  seen: Set(String),
-) -> glance.Type {
-  case type_ {
-    glance.NamedType(name:, module: None, ..) ->
-      case set.contains(seen, name), dict.get(alias_map, name) {
-        False, Ok(aliased) ->
-          resolve_alias_seen(aliased, alias_map, set.insert(seen, name))
-        _, _ -> type_
-      }
-    _ -> type_
-  }
 }
 
 // The callback positions of a producer's returned function, alias-aware at both
@@ -905,10 +679,10 @@ pub fn returned_callback_positions(
   type_: glance.Type,
   alias_map: Dict(String, glance.Type),
 ) -> Result(List(Int), Nil) {
-  use resolved <- result.try(resolve_function_type(type_, alias_map))
+  use resolved <- result.try(typedefs.resolve_function_type(type_, alias_map))
   case resolved {
     FunctionType(_, param_types, _) ->
-      Ok(fn_typed_argument_positions(param_types, alias_map))
+      Ok(typedefs.fn_typed_argument_positions(param_types, alias_map))
     _ -> Error(Nil)
   }
 }
@@ -918,31 +692,6 @@ pub fn assignment_name(name: glance.AssignmentName) -> Option(String) {
     glance.Named(n) -> Some(n)
     glance.Discarded(_) -> None
   }
-}
-
-// The function-typed arguments of a type list: each one's index paired with
-// its type resolved through `alias_map`, in order. The one place an argument
-// list is filtered for callbacks, so a reader that needs only the indices and
-// one that needs the resolved types read the same rule.
-fn fn_typed_arguments(
-  types: List(glance.Type),
-  alias_map: Dict(String, glance.Type),
-) -> List(#(Int, glance.Type)) {
-  types
-  |> list.index_map(fn(type_, index) { #(index, type_) })
-  |> list.filter_map(fn(pair) {
-    use resolved <- result.map(resolve_function_type(pair.1, alias_map))
-    #(pair.0, resolved)
-  })
-}
-
-// Their indices alone — the callback positions for an operator parameter's
-// own argument list.
-fn fn_typed_argument_positions(
-  types: List(glance.Type),
-  alias_map: Dict(String, glance.Type),
-) -> List(Int) {
-  fn_typed_arguments(types, alias_map) |> list.map(fn(pair) { pair.0 })
 }
 
 // Dependency loading

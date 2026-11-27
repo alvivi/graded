@@ -35,7 +35,7 @@ import graded
 import graded/internal/checker
 import graded/internal/config
 import graded/internal/effects
-import graded/internal/extract
+import graded/internal/typedefs
 import graded/internal/typeinfo
 import graded/internal/types.{type ClassificationCheck}
 import simplifile
@@ -110,21 +110,20 @@ fn probe(
       targets,
     )
 
-  let cross_constructors =
-    list.fold(entries, dict.new(), fn(acc, entry) {
+  let constructors =
+    list.fold(entries, typedefs.empty(), fn(acc, entry) {
       let #(module_path, module) = entry
-      dict.merge(
-        acc,
-        extract.constructor_registry(
-          module_path,
-          module,
-          types.declaration_targets(package_targets),
-        ),
+      typedefs.from_module(
+        module_path,
+        module,
+        types.declaration_targets(package_targets),
       )
+      |> typedefs.merge(acc, _)
     })
+    |> typedefs.constructors
   let knowledge_base =
     effects.empty_knowledge_base(support.bundled_catalog(), root)
-    |> effects.with_constructors(cross_constructors)
+    |> effects.with_constructors(constructors)
   let rows =
     list.flat_map(entries, fn(entry) {
       let #(module_path, module) = entry

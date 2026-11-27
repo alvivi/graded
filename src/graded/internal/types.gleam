@@ -1,6 +1,9 @@
 import glance.{type Expression, type Span, type Statement}
+import gleam/bool
 import gleam/dict.{type Dict}
+import gleam/list
 import gleam/option.{type Option}
+import gleam/result
 import gleam/set.{type Set}
 import gleam/string
 
@@ -75,6 +78,17 @@ pub fn build_targets(targets: PackageTargets) -> Set(String) {
   }
 }
 
+// The targets whose definitions a body built on `targets` reads, where a name
+// is defined once per target: the default target's where `targets` holds it,
+// the target a package naming no target is built for, and `targets` otherwise.
+pub fn preferred_targets(targets: Set(String)) -> Set(String) {
+  use <- bool.guard(
+    when: set.is_disjoint(targets, default_target()),
+    return: targets,
+  )
+  default_target()
+}
+
 // The targets a declaration is read on: every target where the package names
 // none. Read by decisions that can *drop* what a declaration states — a
 // `@external` reclassified as ordinary Gleam, a spec line called stale, a
@@ -132,6 +146,89 @@ pub type VarNamespace {
 // beside the reading that recorded it.
 pub type Reading {
   Reading(module: String, target: String)
+}
+
+// One constructor of a custom type as the definition built on `targets`
+// states it: the type with its generic parameters and whether it is opaque,
+// the constructor's position among the type's, and its fields.
+pub type Constructor {
+  Constructor(
+    module: String,
+    type_name: String,
+    parameters: List(String),
+    opaque_: Bool,
+    targets: Set(String),
+    index: Int,
+    name: String,
+    fields: List(ConstructorField),
+  )
+}
+
+// One field of a constructor: its label, its type, and its shape where the
+// declared type is a function.
+pub type ConstructorField {
+  ConstructorField(
+    label: Option(String),
+    type_: TypeExpr,
+    callable: Option(CallableFieldSignature),
+  )
+}
+
+// Every constructor a package can name, by `#(defining module, constructor)`,
+// one per definition: a module may define a type once per target.
+pub opaque type ConstructorRegistry {
+  ConstructorRegistry(constructors: Dict(#(String, String), List(Constructor)))
+}
+
+pub fn no_constructors() -> ConstructorRegistry {
+  ConstructorRegistry(dict.new())
+}
+
+pub fn constructor_registry(
+  constructors: List(Constructor),
+) -> ConstructorRegistry {
+  ConstructorRegistry(
+    list.fold(constructors, dict.new(), fn(acc, constructor) {
+      dict.upsert(acc, #(constructor.module, constructor.name), fn(existing) {
+        list.append(option.unwrap(existing, []), [constructor])
+      })
+    }),
+  )
+}
+
+// The constructors of both; `b`'s win where both name one.
+pub fn merge_constructors(
+  a: ConstructorRegistry,
+  b: ConstructorRegistry,
+) -> ConstructorRegistry {
+  ConstructorRegistry(dict.merge(a.constructors, b.constructors))
+}
+
+pub fn every_constructor(registry: ConstructorRegistry) -> List(Constructor) {
+  list.flatten(dict.values(registry.constructors))
+}
+
+// The constructor `module` defines as `name`, as the definition a body built
+// on `targets` reads states it: the one built on its preferred targets, else
+// one built on any of them.
+pub fn constructor_on(
+  registry: ConstructorRegistry,
+  module: String,
+  name: String,
+  targets: Set(String),
+) -> Result(Constructor, Nil) {
+  use definitions <- result.try(
+    dict.get(registry.constructors, #(module, name)),
+  )
+  let preferred = preferred_targets(targets)
+  list.find(definitions, fn(constructor) {
+    !set.is_disjoint(constructor.targets, preferred)
+  })
+  |> result.lazy_or(fn() {
+    list.find(definitions, fn(constructor) {
+      !set.is_disjoint(constructor.targets, targets)
+    })
+  })
 }
 
 // Effect sets
@@ -909,24 +1006,6 @@ pub type FieldCallProvenance {
   Untraceable
 }
 
-// What a package knows about its custom types' record fields, gathered over
-// every project and dependency module. A field `check` is package-wide, so
-// each of these is too.
-pub type FieldIndex {
-  FieldIndex(
-    // Every labelled field of every custom type, keyed `#(module, type,
-    // field)`. What tells a `check` naming no field at all from one naming a
-    // field that exists and is not callable.
-    labels: Set(#(String, String, String)),
-    // The callable fields' shapes, per variant.
-    callable: Dict(#(String, String, String, String), CallableFieldSignature),
-    // The type each variant belongs to, keyed `#(module, variant)`. A
-    // construction site names the variant it builds while a `check` names the
-    // type, and this is what joins the two.
-    variant_types: Dict(#(String, String), String),
-  )
-}
-
 // One callable record field's shape, as a field `check` measures a
 // construction site against. `arity` is how many parameters the field's
 // `fn(..)` type takes — the number of binders both sides canonicalize to.
@@ -934,8 +1013,8 @@ pub type FieldIndex {
 // own callback positions, which is how many effect binders the constant
 // operator standing in for an unconstrained one is curried over.
 //
-// Keyed per variant by its readers: variants of one type may give a label
-// different types, and a construction site names the variant it builds.
+// Read per constructor and per definition: variants of one type may give a
+// label different types, and so may the definitions of one type per target.
 pub type CallableFieldSignature {
   CallableFieldSignature(arity: Int, callbacks: List(#(Int, List(Int))))
 }
