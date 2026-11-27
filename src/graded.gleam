@@ -5239,7 +5239,7 @@ fn annotate_with_runs(
           #(
             module_path,
             module,
-            primary_reading(module_result, module, primary_target),
+            primary_reading(module_result, module, module_path, primary_target),
           )
         })
       let readings =
@@ -5265,6 +5265,7 @@ fn annotate_with_runs(
         primary_target,
         secondary_runs,
       ))
+      |> typeinfo.with_schemes(readings)
     }
   }
 }
@@ -5279,7 +5280,7 @@ fn target_types(
 ) -> Dict(String, List(typeinfo.TargetTypes)) {
   use <- bool.guard(when: secondary_runs == [], return: dict.new())
   list.fold(primaries, dict.new(), fn(acc, entry) {
-    let #(module_path, _module, primary) = entry
+    let #(module_path, module, primary) = entry
     let secondaries =
       list.map(secondary_runs, fn(run) {
         let #(target, results) = run
@@ -5288,6 +5289,7 @@ fn target_types(
             typeinfo.TargetTypes(
               target: typeinfo.target_name(target),
               expressions: typeinfo.span_types(module_result),
+              schemes: typeinfo.span_schemes(module_result, module, target),
               dropped: typeinfo.holes(
                 list.map(module_result.annotated.dropped, fn(definition) {
                   #(definition.span.start, definition.span.end)
@@ -5298,6 +5300,7 @@ fn target_types(
             typeinfo.TargetTypes(
               target: typeinfo.target_name(target),
               expressions: dict.new(),
+              schemes: dict.new(),
               dropped: typeinfo.holes([]),
             )
         }
@@ -5306,6 +5309,7 @@ fn target_types(
       typeinfo.TargetTypes(
         target: typeinfo.target_name(primary_target),
         expressions: primary.expressions,
+        schemes: primary.schemes,
         dropped: typeinfo.holes(set.to_list(primary.evidence.dropped)),
       ),
       ..secondaries
@@ -5333,7 +5337,7 @@ fn merged_reading(
       Error(Nil) -> acc
       Ok(module_result) -> {
         let #(reading, definitions) =
-          secondary_reading(module_result, module, target)
+          secondary_reading(module_result, module, module_path, target)
         typeinfo.merge_readings(acc, reading, definitions)
       }
     }
@@ -5356,6 +5360,7 @@ fn unfilled_modules(
 fn primary_reading(
   module_result: girard.ModuleResult,
   module: glance.Module,
+  module_path: String,
   target: girard.Target,
 ) -> typeinfo.ModuleReading {
   typeinfo.ModuleReading(
@@ -5368,6 +5373,8 @@ fn primary_reading(
       target,
     ),
     by_target: [],
+    schemes: typeinfo.span_schemes(module_result, module, target),
+    runs: typeinfo.Runs(module_path, typeinfo.target_name(target), []),
   )
 }
 
@@ -5376,10 +5383,11 @@ fn primary_reading(
 fn secondary_reading(
   module_result: girard.ModuleResult,
   module: glance.Module,
+  module_path: String,
   target: girard.Target,
 ) -> #(typeinfo.ModuleReading, Dict(String, #(Int, Int))) {
   #(
-    primary_reading(module_result, module, target),
+    primary_reading(module_result, module, module_path, target),
     list.fold(module.functions, dict.new(), fn(acc, definition) {
       let function = definition.definition
       case typeinfo.kept_on_target(definition, target) {

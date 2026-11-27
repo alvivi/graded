@@ -14,8 +14,10 @@ import gleam/option.{None, Some}
 import gleam/set
 import gleam/string
 import gleeunit/should
+import graded
 import graded/internal/checker
 import graded/internal/typeinfo
+import graded/internal/types
 import qcheck
 
 // The empty index
@@ -903,6 +905,7 @@ fn reading(
   skips skip_entries: List(#(#(Int, Int), String)),
 ) -> typeinfo.ModuleReading {
   typeinfo.ModuleReading(
+    ..typeinfo.no_reading(),
     expressions: dict.from_list(expressions),
     fn_typed: dict.new(),
     evidence: typeinfo.ModuleEvidence(
@@ -931,4 +934,84 @@ fn index(entries: List(#(#(Int, Int), a))) -> Dict(#(Int, Int), a) {
 // A span-keyed skip map from `#(span, bucket)` pairs.
 fn skips(entries: List(#(#(Int, Int), String))) -> Dict(#(Int, Int), String) {
   dict.from_list(entries)
+}
+
+// Schemes and the run behind every entry
+//
+// girard numbers type variables afresh per module and per run, so a reading
+// keeps each definition's scheme and answers every entry beside the run that
+// recorded it.
+
+const gated_source =
+  "pub const limit = 3
+
+pub fn apply(f, x) {
+  f(x)
+}
+
+@target(javascript)
+pub fn only_js() {
+  apply(fn(y) { y }, 1)
+}
+"
+
+fn gated_reading(
+  declared: List(String),
+) -> #(glance.Module, typeinfo.ModuleReading) {
+  let assert Ok(module) = glance.module(gated_source)
+  let info =
+    graded.annotate_on_targets([#("app", module)], fn(_) { Error(Nil) }, [
+      girard.Erlang,
+      girard.JavaScript,
+    ])
+    |> typeinfo.on_declared_targets(set.from_list(declared))
+  #(module, typeinfo.reading_for_module(info, "app"))
+}
+
+pub fn a_reading_keeps_each_definitions_scheme_test() {
+  let #(module, reading) = gated_reading(["erlang"])
+  let #(start, end) = span_of(module, "apply")
+  let assert Some(typeinfo.ReadScheme(reading: identity, scheme:)) =
+    typeinfo.read_scheme_at(reading, start, end)
+  identity |> should.equal(types.Reading("app", "erlang"))
+  list.length(scheme.vars) |> should.equal(2)
+  let assert [constant] = module.constants
+  let location = constant.definition.location
+  typeinfo.read_scheme_at(reading, location.start, location.end)
+  |> option.map(fn(read) { read.scheme.type_ })
+  |> should.equal(Some(Named("gleam", "Int", [])))
+}
+
+pub fn a_filled_definition_reads_as_the_run_that_typed_it_test() {
+  let #(module, reading) = gated_reading(["erlang"])
+  let #(start, end) = span_of(module, "only_js")
+  let assert Some(scheme) = typeinfo.read_scheme_at(reading, start, end)
+  scheme.reading |> should.equal(types.Reading("app", "javascript"))
+  let inside = fn(span: #(Int, Int)) { span.0 >= start && span.1 <= end }
+  let assert Ok(filled) = list.find(dict.keys(reading.expressions), inside)
+  let assert Ok(own) =
+    list.find(dict.keys(reading.expressions), fn(span) { !inside(span) })
+  typeinfo.read_type_at(reading, filled.0, filled.1)
+  |> option.map(fn(read) { read.reading.target })
+  |> should.equal(Some("javascript"))
+  typeinfo.read_type_at(reading, own.0, own.1)
+  |> option.map(fn(read) { read.reading.target })
+  |> should.equal(Some("erlang"))
+}
+
+pub fn each_targets_reading_keeps_its_own_identity_test() {
+  let #(module, reading) = gated_reading(["erlang", "javascript"])
+  let #(start, end) = span_of(module, "apply")
+  let assert Ok(span) =
+    list.find(dict.keys(reading.expressions), fn(span) {
+      span.0 > start && span.1 < end
+    })
+  let assert [Some(erlang), Some(javascript)] =
+    typeinfo.read_types_at(reading, span.0, span.1)
+  erlang.reading |> should.equal(types.Reading("app", "erlang"))
+  javascript.reading |> should.equal(types.Reading("app", "javascript"))
+  list.map(reading.by_target, fn(target) {
+    dict.has_key(target.schemes, #(start, end))
+  })
+  |> should.equal([True, True])
 }
