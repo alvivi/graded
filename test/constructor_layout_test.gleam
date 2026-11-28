@@ -315,7 +315,7 @@ pub fn a_field_check_weighs_a_site_on_every_target_its_body_is_built_on_test() {
     "@target(javascript)\n@external(javascript, \"./j.mjs\", \"chosen\")\npub fn chosen() -> Nil\n"
   let same =
     string.replace(
-      boxes(True, True),
+      boxes(erlang_first, True),
       "idle: fn() -> Nil, run",
       "run: fn() -> Nil, idle",
     )
