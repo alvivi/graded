@@ -289,22 +289,22 @@ fn field_sites(name: String, spec: String, a_source: String, main: String) {
   ]).1
 }
 
+// A field `check` weighs a site on every target its body is built on, and
+// reports each site once: `make_loud`'s on JavaScript, the uncalled `pair`,
+// and each of the three sites alone.
 pub fn a_field_check_weighs_a_site_on_every_target_its_body_is_built_on_test() {
   use erlang_first <- list.each([True, False])
   let source =
     boxes(erlang_first, True)
-    <> "pub fn make_loud() -> Box {\n  Box(quiet, ffi.shout)\n}\n"
+    <> "pub fn make_loud() -> Box {\n  Box(quiet, ffi.shout)\n}\n\npub fn pair(a: fn() -> Nil, b: fn() -> Nil) -> Box {\n  Box(a, b)\n}\n\npub fn sites() -> #(Box, Box, Box) {\n  #(Box(ffi.shout, quiet), Box(quiet, ffi.shout), Box(quiet, ffi.shout))\n}\n"
   let main =
     "@target(javascript)\npub fn main() -> Nil {\n  a.make_loud().run()\n}\n"
-  let violations =
-    field_sites(
-      "every_target",
-      "check probe/a.Box.run : []\n" <> main_check,
-      source,
-      main,
-    )
-  assert has(violations, "make_loud wires probe/a.Box.run")
-  assert has(violations, "main calls field `run`")
+  let spec = "check probe/a.Box.run : []\n" <> main_check
+  let found = field_sites("every_target", spec, source, main)
+  let count = fn(text) { list.count(found, string.contains(_, text)) }
+  let kinds = ["make_loud wires", "main calls field `run`"]
+  let kinds = list.append(kinds, ["at pair", "sites wires"])
+  assert list.map(kinds, count) == [1, 1, 1, 3]
 }
 
 pub fn a_bare_constructor_binds_on_each_target_what_is_built_there_test() {
@@ -351,23 +351,15 @@ pub fn a_template_names_the_constructor_its_callers_target_builds_test() {
   ])
   let spec =
     "check probe/erl_box.Box.run : []\ncheck probe/js_box.Box.run : []\n"
+  let box = fn(fields) { "pub type Box {\n  Box(" <> fields <> ")\n}\n" }
+  let main = "@target(javascript)\npub fn main() -> Nil {\n  let box = "
   let #(_, violations) =
     layout("owner", False, spec, [
-      #(
-        "src/probe/erl_box.gleam",
-        "pub type Box {\n  Box(run: fn() -> Nil, idle: fn() -> Nil)\n}\n",
-      ),
-      #(
-        "src/probe/js_box.gleam",
-        "pub type Box {\n  Box(idle: fn() -> Nil, run: fn() -> Nil)\n}\n",
-      ),
+      #("src/probe/erl_box.gleam", box("run: fn() -> Nil, idle: fn() -> Nil")),
+      #("src/probe/js_box.gleam", box("idle: fn() -> Nil, run: fn() -> Nil")),
       #(
         "src/probe.gleam",
-        selected
-          <> template
-          <> "@target(javascript)\npub fn main() -> Nil {\n  let box = "
-          <> call
-          <> "\n  box.run()\n}\n",
+        selected <> template <> main <> call <> "\n  box.run()\n}\n",
       ),
     ])
   assert has(violations, "main wires probe/js_box.Box.run")
@@ -376,35 +368,26 @@ pub fn a_template_names_the_constructor_its_callers_target_builds_test() {
   // target whose wiring routes its parameter.
   let dep =
     "@target(javascript)\npub type Box {\n  Box(run: fn() -> Nil, idle: fn() -> Nil)\n}\n\n@target(erlang)\npub type Box {\n  Box(fn() -> Nil, run: fn() -> Nil)\n}\n\nfn quiet() -> Nil {\n  Nil\n}\n\npub fn make(f: fn() -> Nil) -> Box {\n  Box(f, quiet)\n}\n"
-  let #(lines, _) =
-    layout(
-      "empty_default",
-      False,
-      "assume dep.make(f: [f]) : [] where runs : []\n",
-      [
-        #("build/packages/dep/src/dep.gleam", dep),
-        consumer(
-          "import dep\n",
-          "@target(javascript)\npub fn main() -> Nil {\n  dep.make(ffi.shout).run()\n}\n",
-        ),
-      ],
-    )
-  assert lines == ["effects probe.main : [Stdout]"]
+  let spec = "assume dep.make(f: [f]) : [] where runs : []\n"
+  let main = main <> "dep.make(ffi.shout)\n  box.run()\n}\n"
+  let files = [
+    #("build/packages/dep/src/dep.gleam", dep),
+    consumer("import dep\n", main),
+  ]
+  assert layout("empty_default", False, spec, files).0
+    == ["effects probe.main : [Stdout]"]
 }
 
 pub fn an_alias_over_a_per_target_import_reads_the_runs_own_test() {
+  let payload = fn(t) {
+    "pub type Payload {\n  Payload(value: " <> t <> ")\n}\n"
+  }
   let source =
     "@target(erlang)\nimport probe/erl_payload as selected\n\n@target(javascript)\nimport probe/js_payload as selected\n\nimport probe/ffi\n\npub type Alias =\n  selected.Payload\n\npub type Box {\n  Box(held: Alias)\n}\n\n@target(javascript)\n@external(javascript, \"./probe_ffi.mjs\", \"consume\")\npub fn consume(box: Box) -> Nil\n\n@target(javascript)\npub fn main() -> Nil {\n  consume(Box(selected.Payload(ffi.shout)))\n}\n"
   let #(lines, violations) =
     layout("alias_import", True, "assume probe.consume : []\n" <> main_check, [
-      #(
-        "src/probe/erl_payload.gleam",
-        "pub type Payload {\n  Payload(value: Int)\n}\n",
-      ),
-      #(
-        "src/probe/js_payload.gleam",
-        "pub type Payload {\n  Payload(value: fn() -> Nil)\n}\n",
-      ),
+      #("src/probe/erl_payload.gleam", payload("Int")),
+      #("src/probe/js_payload.gleam", payload("fn() -> Nil")),
       #("src/probe.gleam", source),
     ])
   assert lines == ["effects probe.main : [Stdout]"]

@@ -5232,15 +5232,11 @@ pub fn check_field_sites(
             cache,
             memo_on(state.1, knowledge_base.active_targets),
           )
-        // A finding two targets share is reported once.
-        let findings =
-          list.filter(next.findings, fn(finding) {
-            !split || !list.contains(state.0.findings, finding)
-          })
-        #(merge_site_reports(state.0, FieldSiteReport(..next, findings:)), memo)
+        #(merge_site_reports(state.0, next), memo)
       },
     )
-  report
+  // A finding two targets read at one site is reported once.
+  FieldSiteReport(..report, findings: list.unique(report.findings))
 }
 
 // Whether any build of this package compiles a definition's body.
@@ -5375,6 +5371,7 @@ fn constructed_fields(
     checks,
     context,
     enclosing,
+    construction.span,
   ))
   case dict.get(construction.fields, check.field) {
     Ok(value) -> [WiredField(check:, signature:, value:, site:, through: None)]
@@ -5398,6 +5395,7 @@ fn template_fields(
     checks,
     context,
     enclosing,
+    call.span,
   ))
   case dict.get(call.fields, check.field) {
     Error(Nil) -> []
@@ -5426,6 +5424,7 @@ fn matching_checks(
   checks: List(FieldCheck),
   context: ImportContext,
   enclosing: String,
+  span: Span,
 ) -> List(#(FieldCheck, types.CallableFieldSignature, types.ConstructionSite)) {
   case
     types.constructor_on(
@@ -5440,6 +5439,7 @@ fn matching_checks(
       let site =
         types.ConstructionSite(
           function: enclosing,
+          span:,
           constructor: types.ConstructorIdentity(
             module: built.module,
             type_name: constructor.type_name,

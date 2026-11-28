@@ -1253,11 +1253,15 @@ pub type CallExplanation {
 }
 
 // Where the package builds a value of a custom type: the enclosing function a
-// diagnostic names it by, and what it builds. The file is the report's own —
-// a field `check` is package-wide, and its findings are grouped by the file
-// they are reported against rather than by anything the site carries.
+// diagnostic names it by, its span, and what it builds. The file is the
+// report's own — a field `check` is package-wide, and its findings are grouped
+// by the file they are reported against.
 pub type ConstructionSite {
-  ConstructionSite(function: String, constructor: ConstructorIdentity)
+  ConstructionSite(
+    function: String,
+    span: Span,
+    constructor: ConstructorIdentity,
+  )
 }
 
 // The constructor a site builds, named down to the variant. Variants of one
