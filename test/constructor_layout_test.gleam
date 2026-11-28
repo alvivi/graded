@@ -290,21 +290,31 @@ fn field_sites(name: String, spec: String, a_source: String, main: String) {
 }
 
 // A field `check` weighs a site on every target its body is built on, and
-// reports each site once: `make_loud`'s on JavaScript, the uncalled `pair`,
-// and each of the three sites alone.
+// decides that on what the site reads there, the value it wires aside. Each
+// site is reported once: `make_loud`'s on JavaScript, the labelled factory's
+// JavaScript call, its Erlang copy no call reaches, the uncalled `pair`, and
+// each of the three sites alone.
 pub fn a_field_check_weighs_a_site_on_every_target_its_body_is_built_on_test() {
   use erlang_first <- list.each([True, False])
   let source =
     boxes(erlang_first, True)
-    <> "pub fn make_loud() -> Box {\n  Box(quiet, ffi.shout)\n}\n\npub fn pair(a: fn() -> Nil, b: fn() -> Nil) -> Box {\n  Box(a, b)\n}\n\npub fn sites() -> #(Box, Box, Box) {\n  #(Box(ffi.shout, quiet), Box(quiet, ffi.shout), Box(quiet, ffi.shout))\n}\n"
+    <> "pub fn make_loud() -> Box {\n  Box(quiet, ffi.shout)\n}\n\npub fn labelled(f: fn() -> Nil) -> Box {\n  Box(run: f, idle: quiet)\n}\n\npub fn pair(a: fn() -> Nil, b: fn() -> Nil) -> Box {\n  Box(a, b)\n}\n\npub fn sites() -> #(Box, Box, Box) {\n  #(Box(ffi.shout, quiet), Box(quiet, ffi.shout), Box(quiet, ffi.shout))\n}\n"
   let main =
-    "@target(javascript)\npub fn main() -> Nil {\n  a.make_loud().run()\n}\n"
+    "@target(javascript)\npub fn main() -> Nil {\n  let _ = a.labelled(ffi.shout)\n  a.make_loud().run()\n}\n"
   let spec = "check probe/a.Box.run : []\n" <> main_check
   let found = field_sites("every_target", spec, source, main)
   let count = fn(text) { list.count(found, string.contains(_, text)) }
-  let kinds = ["make_loud wires", "main calls field `run`"]
-  let kinds = list.append(kinds, ["at pair", "sites wires"])
-  assert list.map(kinds, count) == [1, 1, 1, 3]
+  let kinds = ["make_loud wires", "main calls field `run`", "main wires"]
+  let kinds = list.append(kinds, ["at labelled", "at pair", "sites wires"])
+  assert list.map(kinds, count) == [1, 1, 1, 1, 1, 3]
+  // One `Box`, and a value two imports bind once per target.
+  let source =
+    "@target(erlang)\nimport probe/e as selected\n\n@target(javascript)\nimport probe/j as selected\n\npub type Box {\n  Box(run: fn() -> Nil)\n}\n\npub fn main() -> Nil {\n  let b = Box(selected.chosen)\n  b.run()\n}\n"
+  let foreign =
+    "@target(javascript)\n@external(javascript, \"./j.mjs\", \"chosen\")\npub fn chosen() -> Nil\n"
+  let e = #("src/probe/e.gleam", "pub fn chosen() -> Nil {\n  Nil\n}\n")
+  let files = [e, #("src/probe/j.gleam", foreign), #("src/probe.gleam", source)]
+  assert layout("invariant", False, "check probe.Box.run : []\n", files).1 == []
 }
 
 pub fn a_bare_constructor_binds_on_each_target_what_is_built_there_test() {

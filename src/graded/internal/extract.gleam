@@ -555,20 +555,11 @@ fn factory_kept(
   signature: FactorySignature,
   on: Dict(String, FactorySignature),
 ) -> Result(FactorySignature, Nil) {
-  let routes = fn(signature: FactorySignature) {
-    signature.fields != dict.new()
-  }
+  let routes = fn(one: FactorySignature) { one.fields != dict.new() }
   case routes(signature) || list.any(dict.values(on), routes) {
     True -> Ok(FactorySignature(..signature, on:))
     False -> Error(Nil)
   }
-}
-
-fn update_kept(
-  signature: UpdateSignature,
-  on: Dict(String, UpdateSignature),
-) -> Result(UpdateSignature, Nil) {
-  Ok(UpdateSignature(..signature, on:))
 }
 
 // Whether a definition is `@external`: its implementation is foreign code, so
@@ -977,7 +968,7 @@ pub fn public_update_signatures(
     context,
     package_targets,
     update_signature,
-    update_kept,
+    fn(signature, on) { Ok(UpdateSignature(..signature, on:)) },
   )
   |> dict.to_list()
   |> list.map(fn(entry) { #(#(module_path, entry.0), entry.1) })
@@ -1014,7 +1005,7 @@ pub fn update_map(
       |> with_constructors(constructors),
     package_targets,
     update_signature,
-    update_kept,
+    fn(signature, on) { Ok(UpdateSignature(..signature, on:)) },
   )
 }
 
