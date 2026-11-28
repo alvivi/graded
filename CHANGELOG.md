@@ -14,8 +14,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   writes it, in a package naming no target too: `check app.main : []` over a
   JavaScript-only `main` building `Box(quiet, loud)` and calling `box.run()`
   passed where the JavaScript definition puts `loud` in `run`, and now fails.
-  Imported constructors, factory and update functions, and a field `check`'s
-  construction sites read their fields the same way.
+  Imported constructors, a call to a factory or update function, a field
+  `check`'s construction sites, and a field call on a value of the module's
+  own type read their fields the same way.
 
 ## [0.24.0] - 2026-11-27
 

@@ -5413,7 +5413,7 @@ fn matching_checks(
       list.find_map(constructor.fields, fn(field) {
         case field.label == Some(check.field), field.callable {
           True, Some(signature) -> Ok(#(check, signature, site))
-          _, _ -> Error(Nil)
+          True, None | False, _ -> Error(Nil)
         }
       })
     }
@@ -12724,8 +12724,8 @@ fn resolve_undeclared_field(
 // the field-bound match in `resolve_field_call`) or collapses to `[Unknown]`
 // when nothing binds it (`collapse_phantom_vars` during infer, the concretize at
 // the check boundary, and the consume-side guard in `substitute_at_call_site`).
-// `type_name` is `""` for a receiver typed only syntactically (the syntactic
-// fallback yields no module), which the same-module set still matches by name.
+// `module` is `""` for a receiver typed only syntactically (the syntactic
+// fallback yields no module), whose type is looked up by name in this module.
 fn field_fallback(
   object: String,
   label: String,
@@ -12738,10 +12738,10 @@ fn field_fallback(
   // for it, since no `check` bound can name it and an inferred spec shouldn't
   // carry one.
   let has_path = object != extract.computed_receiver
-  // The field registry holds only the current module's types. An imported
-  // receiver type sharing a name with a local fn-typed type must not borrow the
-  // local field. `module` is the receiver type's defining module (from girard);
-  // "" is the syntactic-annotation fallback, matched by name as before.
+  // Only a type this module defines is read: an imported receiver type sharing
+  // a name with a local fn-typed type must not borrow the local field. `module`
+  // is the receiver type's defining module (from girard); "" is the
+  // syntactic-annotation fallback, matched by name in this module.
   let in_scope = module == "" || module == context.module_path
   case has_path && in_scope && is_fn_typed_field(context, type_name, label) {
     True -> TVar(object <> "." <> label)
@@ -12764,10 +12764,10 @@ pub fn polymorphic_field_effect() -> types.TypeFieldEffect {
   types.TypeFieldEffect(TVar(self_field_marker), [], None, types.Inferred)
 }
 
-// Whether a labelled field of a same-module custom type is `fn`-typed, as the
-// definition built on the body's targets states it. A `""` type name
-// (syntactic-only receiver type) can't be matched against a concrete type, so
-// it never reports `fn`-typed — the conservative `[Unknown]` still wins there.
+// Whether a labelled field of a custom type this module defines is `fn`-typed,
+// as the definition built on the body's targets states it. A name the module
+// defines no type by — `""` for an unresolved receiver type — never reports
+// `fn`-typed, so the conservative `[Unknown]` wins there.
 fn is_fn_typed_field(
   context: ImportContext,
   type_name: String,

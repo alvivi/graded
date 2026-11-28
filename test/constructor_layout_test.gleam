@@ -70,6 +70,9 @@ fn probe(source: String) -> List(#(String, String)) {
   [#("src/probe.gleam", "import probe/ffi\n\n" <> source)]
 }
 
+// A four-cell order matrix: either definition written first, `run` first on
+// either target. The cells whose JavaScript layout a single layout read chose
+// already read `[Stdout]` before, and are controls.
 pub fn a_positional_construction_reads_its_bodys_target_layout_test() {
   use #(erlang_first, run_first_on_erlang) <- list.each([
     #(True, True),

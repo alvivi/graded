@@ -1092,8 +1092,9 @@ a body `@target` keeps to JavaScript.
 
 A custom type `@target` defines once per target is read the same way. A
 positional construction such as `Box(quiet, loud)`, an imported constructor, a
-factory or update function, and a field `check`'s construction site read the
-fields of the definition built on the targets of the body that writes them: a
+call to a factory or update function, a field `check`'s construction site, and
+a field call on a value of the module's own type read the fields of the
+definition built on the targets of the body that writes them: a
 package naming both targets reads each target's definition on that target, and
 one naming neither reads the Erlang definition, save in a body `@target` keeps
 to JavaScript.
