@@ -5628,18 +5628,14 @@ fn template_of(
   targets: Set(String),
 ) -> Option(Template) {
   case factory, update {
-    Ok(factory), _ ->
-      Some(Template(
-        constructor: factory.constructor,
-        fields: types.factory_fields(factory, targets),
-        param_labels: factory.param_labels,
-      ))
-    Error(Nil), Ok(update) ->
-      Some(Template(
-        constructor: update.constructor,
-        fields: update.fields,
-        param_labels: update.param_labels,
-      ))
+    Ok(factory), _ -> {
+      let factory = types.factory_on(factory, targets)
+      Some(Template(factory.constructor, factory.fields, factory.param_labels))
+    }
+    Error(Nil), Ok(update) -> {
+      let update = types.update_on(update, targets)
+      Some(Template(update.constructor, update.fields, update.param_labels))
+    }
     Error(Nil), Error(Nil) -> None
   }
 }

@@ -157,7 +157,8 @@ pub fn an_ungated_template_wires_a_call_on_its_callers_targets_test() {
     "pub fn make(a: fn() -> Nil, b: fn() -> Nil) -> M.Box {\n  M.Box(a, b)\n}\n\npub fn with_run(box: M.Box, run: fn() -> Nil) -> M.Box {\n  M.Box(..box, run:)\n}\n\n"
   let flags = [True, False]
   // A JavaScript-gated main, an ungated one, an ungated one in a package
-  // naming both targets, and a gated main calling templates gated with it.
+  // naming both targets, and a gated main calling templates gated with it,
+  // each with the templates in the same module or an installed dependency.
   use #(gated, both_targets, gated_templates) <- list.each([
     #(True, False, False),
     #(False, False, False),
@@ -272,6 +273,66 @@ pub fn a_constructor_another_module_defines_on_one_target_is_not_wired_test() {
       ],
     )
   assert violations != []
+}
+
+fn has(violations: List(String), text: String) -> Bool {
+  list.any(violations, string.contains(_, text))
+}
+
+pub fn a_template_names_the_constructor_its_callers_target_builds_test() {
+  let selected =
+    "@target(erlang)\nimport probe/erl_box as selected\n\n@target(javascript)\nimport probe/js_box as selected\n\nimport probe/ffi\n\nfn quiet() -> Nil {\n  Nil\n}\n\n"
+  use #(template, call) <- list.each([
+    #(
+      "pub fn make(a: fn() -> Nil, b: fn() -> Nil) -> selected.Box {\n  selected.Box(a, b)\n}\n\n",
+      "make(quiet, ffi.shout)",
+    ),
+    #(
+      "pub fn with_run(box: selected.Box, run: fn() -> Nil) -> selected.Box {\n  selected.Box(..box, run:)\n}\n\n",
+      "with_run(selected.Box(quiet, quiet), ffi.shout)",
+    ),
+  ])
+  let spec =
+    "check probe/erl_box.Box.run : []\ncheck probe/js_box.Box.run : []\n"
+  let #(_, violations) =
+    layout("owner", False, spec, [
+      #(
+        "src/probe/erl_box.gleam",
+        "pub type Box {\n  Box(run: fn() -> Nil, idle: fn() -> Nil)\n}\n",
+      ),
+      #(
+        "src/probe/js_box.gleam",
+        "pub type Box {\n  Box(idle: fn() -> Nil, run: fn() -> Nil)\n}\n",
+      ),
+      #(
+        "src/probe.gleam",
+        selected
+          <> template
+          <> "@target(javascript)\npub fn main() -> Nil {\n  let box = "
+          <> call
+          <> "\n  box.run()\n}\n",
+      ),
+    ])
+  assert has(violations, "main wires probe/js_box.Box.run")
+  assert !has(violations, "main wires probe/erl_box")
+  // A dependency's factory whose default wiring routes nothing is read on the
+  // target whose wiring routes its parameter.
+  let dep =
+    "@target(javascript)\npub type Box {\n  Box(run: fn() -> Nil, idle: fn() -> Nil)\n}\n\n@target(erlang)\npub type Box {\n  Box(fn() -> Nil, run: fn() -> Nil)\n}\n\nfn quiet() -> Nil {\n  Nil\n}\n\npub fn make(f: fn() -> Nil) -> Box {\n  Box(f, quiet)\n}\n"
+  let #(lines, _) =
+    layout(
+      "empty_default",
+      False,
+      "assume dep.make(f: [f]) : [] where runs : []\n",
+      [
+        #("build/packages/dep/src/dep.gleam", dep),
+        consumer(
+          "import dep\n",
+          "@target(javascript)\npub fn main() -> Nil {\n  dep.make(ffi.shout).run()\n}\n",
+        ),
+      ],
+    )
+  assert lines == ["effects probe.main : [Stdout]"]
 }
 
 pub fn an_alias_over_a_per_target_import_reads_the_runs_own_test() {

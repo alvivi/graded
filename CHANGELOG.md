@@ -17,6 +17,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Imported constructors, a call to a factory or update function, a field
   `check`'s construction sites, and a field call on a value of the module's
   own type read their fields the same way.
+- A call to a factory or update function reads the constructor it builds on
+  the caller's target.
 
 ## [0.24.0] - 2026-11-27
 

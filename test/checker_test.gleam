@@ -3091,7 +3091,7 @@ pub fn caller() -> Nil {
           #("dep", "make"),
           types.FactorySignature(
             fields: dict.from_list([#("to_error", 0)]),
-            fields_on: dict.new(),
+            on: dict.new(),
             param_labels: dict.new(),
             constructor: types.BuiltConstructor(
               module: "dep",
