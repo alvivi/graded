@@ -5204,9 +5204,12 @@ pub fn check_field_sites(
         // the ones built there. The value a site wires, and the targets a
         // definition is built on, do not decide it.
         let whole = read(knowledge_base)
+        let targets = option.unwrap(knowledge_base.active_targets, set.new())
         let alone =
-          option.unwrap(knowledge_base.active_targets, set.new())
-          |> set.to_list
+          case set.to_list(targets) {
+            [_, _, ..] as targets -> targets
+            [] | [_] -> []
+          }
           |> list.map(fn(target) {
             Some(set.from_list([target]))
             |> effects.with_active_targets(knowledge_base, _)
