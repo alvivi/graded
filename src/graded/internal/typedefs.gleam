@@ -238,25 +238,24 @@ pub fn from_module(
     |> set.to_list
     |> list.sort(string.compare)
   }
-  // The aliases built on each reach, as written and as resolved.
+  // The aliases built on each reach, as written.
   let views =
     list.map(module.custom_types, reach)
     |> list.unique
     |> list.map(fn(reach) {
       let visible =
         list.filter(module.type_aliases, compiled(_, set.from_list(reach)))
-      #(reach, #(type_alias_map(visible), local_aliases(visible, scope_on)))
+      #(reach, type_alias_map(visible))
     })
     |> dict.from_list
   let read = fn(definition: glance.Definition(glance.CustomType)) {
     let glance.CustomType(name:, parameters:, variants:, opaque_:, ..) =
       definition.definition
     let built = extract.compiled_targets(definition, targets)
-    let #(alias_map, aliases) =
-      dict.get(views, reach(definition))
-      |> result.unwrap(#(dict.new(), dict.new()))
+    let alias_map =
+      dict.get(views, reach(definition)) |> result.unwrap(dict.new())
     let scope = Scope(..scope_on(built), parameters: set.from_list(parameters))
-    let read_field = field(_, scope, alias_map, aliases)
+    let read_field = field(_, scope, alias_map)
     #(
       #(module_path, name),
       list.index_map(variants, fn(variant, index) {
@@ -311,37 +310,6 @@ pub fn from_module(
       |> list.flat_map(fn(entry) { list.map(entry.1, pair.new(entry.0, _)) })
       |> grouped,
   )
-}
-
-// Each of `aliases` whose name no other of them defines differently, by name:
-// its parameters and the type it stands for.
-fn local_aliases(
-  aliases: List(glance.Definition(glance.TypeAlias)),
-  scope_on: fn(Set(String)) -> Scope,
-) -> Dict(String, #(List(String), TypeExpr)) {
-  list.fold(aliases, dict.new(), fn(acc, definition) {
-    let glance.TypeAlias(name:, parameters:, aliased:, ..) =
-      definition.definition
-    let scope =
-      Scope(
-        ..scope_on(extract.compiled_targets(definition, types.every_target())),
-        parameters: set.from_list(parameters),
-      )
-    let read = #(parameters, resolve(aliased, scope))
-    dict.upsert(acc, name, fn(seen) {
-      case seen {
-        None -> Ok(read)
-        Some(seen) if seen == Ok(read) -> seen
-        Some(_) -> Error(Nil)
-      }
-    })
-  })
-  |> dict.fold(dict.new(), fn(acc, name, read) {
-    case read {
-      Ok(read) -> dict.insert(acc, name, read)
-      Error(Nil) -> acc
-    }
-  })
 }
 
 // What a type name written anywhere in one module can refer to.
@@ -409,7 +377,6 @@ fn field(
   field: glance.VariantField,
   scope: Scope,
   alias_map: Dict(String, glance.Type),
-  aliases: Dict(String, #(List(String), TypeExpr)),
 ) -> types.ConstructorField {
   let #(label, item) = case field {
     glance.LabelledVariantField(item:, label:) -> #(Some(label), item)
@@ -417,7 +384,7 @@ fn field(
   }
   types.ConstructorField(
     label:,
-    type_: expanded(resolve(item, scope), scope.module_path, aliases, 16),
+    type_: resolve(item, scope),
     callable: case resolve_function_type(item, alias_map) {
       Ok(glance.FunctionType(_, parameters, _)) ->
         Some(types.CallableFieldSignature(
@@ -431,34 +398,6 @@ fn field(
       | Error(Nil) -> None
     },
   )
-}
-
-// `type_` with each of `module`'s `aliases` it names replaced by what it
-// stands for at the arguments written, `depth` levels deep.
-fn expanded(
-  type_: TypeExpr,
-  module: String,
-  aliases: Dict(String, #(List(String), TypeExpr)),
-  depth: Int,
-) -> TypeExpr {
-  use <- bool.guard(depth == 0, type_)
-  let inner = expanded(_, module, aliases, depth - 1)
-  case type_ {
-    NamedExpr(module: defining, name:, arguments:) ->
-      case defining == module, dict.get(aliases, name) {
-        True, Ok(#(parameters, aliased)) ->
-          case instantiate([aliased], parameters, arguments) {
-            Ok([type_]) -> inner(type_)
-            Ok(_) | Error(Nil) -> type_
-          }
-        True, Error(Nil) | False, _ ->
-          NamedExpr(defining, name, list.map(arguments, inner))
-      }
-    FnExpr(parameters:, return:) ->
-      FnExpr(list.map(parameters, inner), inner(return))
-    TupleExpr(elements:) -> TupleExpr(list.map(elements, inner))
-    ParamExpr(..) | VarExpr(..) | UnresolvedExpr -> type_
-  }
 }
 
 // The field types of `constructors`, all in one list.
@@ -625,15 +564,18 @@ fn zipped(
 
 // The type of each variable `pattern` binds, read off `subject`, the type of
 // the value it matches, and `constructor_of`, which resolves a constructor
-// pattern's name as the body reads it. A variable this cannot place is left
-// out, and a bit array segment's binders are outside what it reads.
+// pattern's name as the body reads it. A field's type reads each alias of
+// `registry`, the run's own, as what it stands for. A variable this cannot
+// place is left out, and a bit array segment's binders are outside what it
+// reads.
 pub fn pattern_types(
   pattern: glance.Pattern,
   subject: TypeExpr,
   constructor_of: fn(option.Option(String), String) -> Result(Constructor, Nil),
+  registry: TypeRegistry,
 ) -> List(#(String, TypeExpr)) {
   let inner = fn(pattern, subject) {
-    pattern_types(pattern, subject, constructor_of)
+    pattern_types(pattern, subject, constructor_of, registry)
   }
   case pattern, subject {
     glance.PatternVariable(name:, ..), _ -> [#(name, subject)]
@@ -667,12 +609,16 @@ pub fn pattern_types(
           built.parameters,
           type_arguments,
         ))
+        let types =
+          list.map(types, fn(type_) {
+            result.map(expanded(registry, type_, 1000), pair.first)
+          })
         let labels = list.map(built.fields, fn(field) { field.label })
         use #(slots, _free) <- result.map(placement(arguments, labels))
         list.zip(arguments, list.map(slots, extract.at(types, _)))
       }
       use #(argument, type_) <- list.flat_map(result.unwrap(fields, []))
-      case argument, type_ {
+      case argument, result.flatten(type_) {
         glance.ShorthandField(label:, ..), Ok(type_) -> [#(label, type_)]
         glance.LabelledField(item:, ..), Ok(type_)
         | glance.UnlabelledField(item:), Ok(type_)
@@ -700,11 +646,47 @@ pub fn pattern_types(
   }
 }
 
+// `type_` with each alias `registry` defines one way replaced by what it
+// stands for, beside the steps left of `budget`: `Error(Nil)` past it.
+fn expanded(
+  registry: TypeRegistry,
+  type_: TypeExpr,
+  budget: Int,
+) -> Result(#(TypeExpr, Int), Nil) {
+  use <- bool.guard(budget <= 0, Error(Nil))
+  let each = fn(types, rebuild) {
+    list.try_fold(types, #([], budget - 1), fn(acc, type_) {
+      use #(type_, budget) <- result.map(expanded(registry, type_, acc.1))
+      #([type_, ..acc.0], budget)
+    })
+    |> result.map(fn(acc) { #(rebuild(list.reverse(acc.0)), acc.1) })
+  }
+  case type_ {
+    NamedExpr(module:, name:, arguments:) ->
+      case
+        result.map(dict.get(registry.definitions, #(module, name)), list.unique)
+      {
+        Ok([AliasDefinition(parameters:, aliased:)]) ->
+          case instantiate([aliased], parameters, arguments) {
+            Ok([type_]) -> expanded(registry, type_, budget - 1)
+            Ok(_) | Error(Nil) -> Error(Nil)
+          }
+        Ok(_) | Error(Nil) -> each(arguments, NamedExpr(module, name, _))
+      }
+    FnExpr(parameters:, return:) ->
+      each([return, ..parameters], fn(types) {
+        FnExpr(list.drop(types, 1), list.first(types) |> result.unwrap(return))
+      })
+    TupleExpr(elements:) -> each(elements, TupleExpr)
+    ParamExpr(..) | VarExpr(..) | UnresolvedExpr -> Ok(#(type_, budget - 1))
+  }
+}
+
 // The type of the callback a `use` hands its callee, whose type at the call is
 // `callee`: the written `arguments` placed by `labels`, the callee's parameter
-// labels in order, the callback takes the one slot none of them took, a
-// function. A callee with no labels — a field or a function value — takes each
-// argument by position.
+// labels in order, one per parameter, the callback takes the one slot none of
+// them took, a function. A callee with no labels — a field or a function value
+// — takes each argument by position.
 pub fn use_callback_type(
   callee: TypeExpr,
   labels: List(option.Option(String)),
