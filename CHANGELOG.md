@@ -14,11 +14,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   writes it, in a package naming no target too: `check app.main : []` over a
   JavaScript-only `main` building `Box(quiet, loud)` and calling `box.run()`
   passed where the JavaScript definition puts `loud` in `run`, and now fails.
-  Imported constructors, a call to a factory or update function, a field
-  `check`'s construction sites, and a field call on a value of the module's
-  own type read their fields the same way.
-- A call to a factory or update function reads the constructor it builds on
-  the caller's target.
+  Imported constructors, a call to a factory or update function, and a field
+  call on a value of the module's own type read their fields the same way.
+- A field `check` weighs each construction site on every target its body is
+  built on: `check app/a.Box.run : []` passed over an ungated function
+  building `Box(quiet, loud)` where the JavaScript definition puts `loud` in
+  `run`, and now fails. A call to a factory or update function reads the
+  constructor it builds on the caller's target.
 
 ## [0.24.0] - 2026-11-27
 

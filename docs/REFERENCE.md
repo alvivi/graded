@@ -1092,12 +1092,15 @@ a body `@target` keeps to JavaScript.
 
 A custom type `@target` defines once per target is read the same way. A
 positional construction such as `Box(quiet, loud)`, an imported constructor, a
-call to a factory or update function, a field `check`'s construction site, and
-a field call on a value of the module's own type read the fields of the
-definition built on the targets of the body that writes them: a
-package naming both targets reads each target's definition on that target, and
-one naming neither reads the Erlang definition, save in a body `@target` keeps
-to JavaScript.
+call to a factory or update function, and a field call on a value of the
+module's own type read the fields of the definition built on the targets of the
+body that writes them: a package naming both targets reads each target's
+definition on that target, and one naming neither reads the Erlang definition,
+save in a body `@target` keeps to JavaScript. A field `check` weighs each
+construction site on every target its body is built on, reading there the
+constructor a name binds, its fields, and the wiring and constructor of a
+factory or update function the site calls; it passes only where the site
+passes on each.
 
 The type inference follows a `@target` attribute to its own target rather than to
 the package's. It runs once per target some function in your source is gated to —
