@@ -195,9 +195,9 @@ pub fn constructor_registry(
   constructors: List(Constructor),
 ) -> ConstructorRegistry {
   let index = fn(key) {
-    list.fold(constructors, dict.new(), fn(acc, constructor) {
+    list.fold(list.reverse(constructors), dict.new(), fn(acc, constructor) {
       dict.upsert(acc, key(constructor), fn(existing) {
-        list.append(option.unwrap(existing, []), [constructor])
+        [constructor, ..option.unwrap(existing, [])]
       })
     })
   }
