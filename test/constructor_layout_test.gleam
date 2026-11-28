@@ -279,6 +279,63 @@ fn has(violations: List(String), text: String) -> Bool {
   list.any(violations, string.contains(_, text))
 }
 
+// Every field `check` site in `probe`'s modules, `a_source` in `probe/a` and
+// `main` in `probe`, with `model`'s single `Box` beside them.
+fn field_sites(name: String, spec: String, a_source: String, main: String) {
+  layout(name, False, spec, [
+    #("src/probe/model.gleam", "pub type Box {\n  Box(run: fn() -> Nil)\n}\n"),
+    #("src/probe/a.gleam", "import probe/ffi\n\n" <> a_source),
+    consumer("import probe/a\n", main),
+  ]).1
+}
+
+pub fn a_field_check_weighs_a_site_on_every_target_its_body_is_built_on_test() {
+  use erlang_first <- list.each([True, False])
+  let source =
+    boxes(erlang_first, True)
+    <> "pub fn make_loud() -> Box {\n  Box(quiet, ffi.shout)\n}\n"
+  let main =
+    "@target(javascript)\npub fn main() -> Nil {\n  a.make_loud().run()\n}\n"
+  let violations =
+    field_sites(
+      "every_target",
+      "check probe/a.Box.run : []\n" <> main_check,
+      source,
+      main,
+    )
+  assert has(violations, "make_loud wires probe/a.Box.run")
+  assert has(violations, "main calls field `run`")
+}
+
+pub fn a_bare_constructor_binds_on_each_target_what_is_built_there_test() {
+  let own = "pub type Box {\n  Box(run: fn() -> Nil)\n}\n\n"
+  let make = "pub fn make(f: fn() -> Nil) -> Box {\n  Box(f)\n}\n"
+  // The target importing `model`'s `Box`, whether `main` keeps to JavaScript,
+  // and the type checked.
+  use #(importer, other, gated, checked) <- list.each([
+    #("erlang", "javascript", False, "model"),
+    #("javascript", "erlang", True, "model"),
+    #("erlang", "javascript", True, "a"),
+  ])
+  let source =
+    "@target("
+    <> importer
+    <> ")\nimport probe/model.{type Box, Box}\n\n@target("
+    <> other
+    <> ")\n"
+    <> own
+    <> make
+  let main = "pub fn main() -> Nil {\n  let _ = a.make(ffi.shout)\n  Nil\n}\n"
+  let main = case gated {
+    True -> "@target(javascript)\n" <> main
+    False -> main
+  }
+  let spec = "check probe/" <> checked <> ".Box.run : []\n"
+  let violations = field_sites("bare_" <> importer, spec, source, main)
+  assert violations != []
+  assert checked == "model" || has(violations, "main wires probe/a.Box.run")
+}
+
 pub fn a_template_names_the_constructor_its_callers_target_builds_test() {
   let selected =
     "@target(erlang)\nimport probe/erl_box as selected\n\n@target(javascript)\nimport probe/js_box as selected\n\nimport probe/ffi\n\nfn quiet() -> Nil {\n  Nil\n}\n\n"

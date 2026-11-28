@@ -1305,7 +1305,11 @@ fn field_check_results(
       let #(gleam_path, report) = entry
       let uncalled =
         report.templates
-        |> list.filter(fn(template) { !set.contains(called, template.function) })
+        |> list.filter(fn(template) {
+          !list.any(set.to_list(template.targets), fn(target) {
+            set.contains(called, #(template.function, target))
+          })
+        })
         |> list.map(fn(template) {
           types.UnprovedCheck(
             subject: template.check_path,

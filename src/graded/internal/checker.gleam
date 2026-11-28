@@ -5121,8 +5121,9 @@ pub type FieldSiteReport {
     // parameters. What such a site wires is decided by the template's callers,
     // so one no visible call reaches proves nothing.
     templates: List(FieldTemplate),
-    // The templates this module's calls reached, by qualified name.
-    called: Set(String),
+    // The templates this module's calls reached, by qualified name, beside
+    // each target a call was read on.
+    called: Set(#(String, String)),
     // The `check` paths at least one site in this module answered to. A check
     // no site anywhere in the package answers holds vacuously.
     touched: Set(String),
@@ -5136,6 +5137,8 @@ pub type FieldTemplate {
     function: String,
     check_path: String,
     site: types.ConstructionSite,
+    // The targets its body was read on: a call read on another reaches none.
+    targets: Set(String),
   )
 }
 
@@ -5175,7 +5178,6 @@ pub fn check_field_sites(
         ),
       ),
       fn(state: #(FieldSiteReport, Memo), definition) {
-        let #(report, memo) = state
         // A body no build of this package compiles builds no value: `@target`
         // keeps a definition out of the field pass exactly as it keeps one out
         // of the effects channel, which infers and checks the same function as
@@ -5188,13 +5190,39 @@ pub fn check_field_sites(
         // And a body that is built is read on the targets it runs on, the same
         // narrowing every other walk of one performs: a site wiring a name the
         // build reaches no declaration of is weighed by what runs there.
-        let #(knowledge_base, memo) =
-          body_walk(knowledge_base, memo, definition, package_targets)
+        let knowledge_base =
+          body_knowledge_base(knowledge_base, definition, package_targets)
+        let read = fn(knowledge_base: KnowledgeBase) {
+          let context = body_imports(context, knowledge_base)
+          let sites =
+            wired_fields(definition.definition, module_path, checks, context)
+          #(knowledge_base, context, sites)
+        }
+        // A body built on several targets is weighed on each alone wherever one
+        // of them reads its sites differently: the constructor a bare name
+        // binds, its layout and signature, and a template's wiring are each
+        // the ones built there.
+        let whole = read(knowledge_base)
+        let alone =
+          option.unwrap(knowledge_base.active_targets, set.new())
+          |> set.to_list
+          |> list.map(fn(target) {
+            Some(set.from_list([target]))
+            |> effects.with_active_targets(knowledge_base, _)
+            |> read
+          })
+        let split = list.any(alone, fn(one) { one.2 != whole.2 })
+        let readings = case split {
+          True -> alone
+          False -> [whole]
+        }
+        use state, one <- list.fold(readings, state)
+        let #(knowledge_base, context, sites) = one
         let #(next, memo) =
           function_field_sites(
+            sites,
             definition.definition,
             module_path,
-            checks,
             module_functions,
             context,
             knowledge_base,
@@ -5202,9 +5230,14 @@ pub fn check_field_sites(
             registry,
             reading,
             cache,
-            memo,
+            memo_on(state.1, knowledge_base.active_targets),
           )
-        #(merge_site_reports(report, next), memo)
+        // A finding two targets share is reported once.
+        let findings =
+          list.filter(next.findings, fn(finding) {
+            !split || !list.contains(state.0.findings, finding)
+          })
+        #(merge_site_reports(state.0, FieldSiteReport(..next, findings:)), memo)
       },
     )
   report
@@ -5227,10 +5260,25 @@ fn body_is_built(
 
 // One function body's sites: the values it wires directly, and the values its
 // calls to templates wire through them.
-fn function_field_sites(
+fn wired_fields(
   function: Function,
   module_path: String,
   checks: List(FieldCheck),
+  context: ImportContext,
+) -> List(WiredField) {
+  let extracted = extract.extract_function_calls(function, context)
+  list.append(
+    constructed_fields(extracted, function.name, checks, context),
+    template_fields(extracted, function.name, checks, context, module_path),
+  )
+}
+
+// What `sites`, read off one body on the targets `knowledge_base` walks it on,
+// prove there.
+fn function_field_sites(
+  sites: List(WiredField),
+  function: Function,
+  module_path: String,
   module_functions: Set(String),
   context: ImportContext,
   knowledge_base: KnowledgeBase,
@@ -5240,8 +5288,7 @@ fn function_field_sites(
   cache: LocalCache,
   memo: Memo,
 ) -> #(FieldSiteReport, Memo) {
-  let context = body_imports(context, knowledge_base)
-  let extracted = extract.extract_function_calls(function, context)
+  let targets = option.unwrap(knowledge_base.active_targets, set.new())
   let parameters = frame_lexicon(function, FunctionFrame)
   let weigh = fn(state: #(FieldSiteReport, Memo), wired: WiredField) {
     let #(report, memo) = state
@@ -5264,9 +5311,11 @@ fn function_field_sites(
         report,
         FieldSiteReport(
           findings:,
-          templates:,
+          templates: list.map(templates, fn(template) {
+            FieldTemplate(..template, targets:)
+          }),
           called: case wired.through {
-            Some(callee) -> set.from_list([callee])
+            Some(callee) -> set.map(targets, fn(target) { #(callee, target) })
             None -> set.new()
           },
           touched: set.from_list([wired.check.path]),
@@ -5275,14 +5324,7 @@ fn function_field_sites(
       memo,
     )
   }
-  list.fold(
-    list.append(
-      constructed_fields(extracted, function.name, checks, context),
-      template_fields(extracted, function.name, checks, context, module_path),
-    ),
-    #(empty_site_report(), memo),
-    weigh,
-  )
+  list.fold(sites, #(empty_site_report(), memo), weigh)
 }
 
 fn empty_site_report() -> FieldSiteReport {
@@ -5464,6 +5506,7 @@ fn weigh_wired_field(
           function: enclosing,
           check_path: wired.check.path,
           site: wired.site,
+          targets: set.new(),
         ),
       ],
       memo,
