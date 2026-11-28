@@ -652,8 +652,10 @@ pub fn build(chosen: List(fn() -> Nil)) -> Handler {
 parameter, so what it wires is whatever its callers pass. A factory this package
 never calls — a public one built for consumers, say — has no site to weigh, and
 none outside the package is one graded can see. A call reaches a factory's copy
-only on a target that copy is built on: where the factory's layout differs per
-target and only JavaScript code calls it, its Erlang copy is unproved.
+only on that copy's own target. An ungated factory whose layout differs per
+target has a copy on each, and so does a factory written twice under `@target`,
+whatever its type: where only JavaScript code calls it, its Erlang copy is
+unproved.
 
 **How to avoid both** — wire the field at a site graded can trace, or declare the
 field with an `assume` line, which is the trusted form for a field graded cannot

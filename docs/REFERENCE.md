@@ -1096,12 +1096,15 @@ call to a factory or update function, and a field call on a value of the
 module's own type read the fields of the definition built on the targets of the
 body that writes them: a package naming both targets reads each target's
 definition on that target, and one naming neither reads the Erlang definition,
-save in a body `@target` keeps to JavaScript. A field `check` weighs each
-construction site on every target its body is built on (where that Gleam body
-runs, not where a foreign implementation replaces it), reading there the
-constructor a name binds, its fields, and the wiring and constructor of a
-factory or update function the site calls; it passes only where the site
-passes on each.
+save in a body `@target` keeps to JavaScript. A field `check` reads the whole
+body enclosing a site again on each target alone, among those where that Gleam
+body runs (not where a foreign implementation replaces it), when any checked
+site in it reads differently on some target: the constructor a name binds, its
+layout or field signature, or the wiring of a factory or update function the
+site calls. The check then passes only where every site passes on each. Any
+other body is read once, on its own targets: a target the package names, or
+one `@target` gives the body, decides the reading, and an ungated body read on
+several targets reads the Erlang definitions and imports, the default.
 
 The type inference follows a `@target` attribute to its own target rather than to
 the package's. It runs once per target some function in your source is gated to —
