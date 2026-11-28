@@ -7,6 +7,7 @@
 import girard
 import glance
 import gleam/dict
+import gleam/int
 import gleam/list
 import gleam/option.{None, Some}
 import gleam/set
@@ -136,7 +137,7 @@ pub fn pattern_variables_take_their_types_from_the_subject_test() {
   let assert [glance.Assignment(pattern:, ..), _] =
     function(source, "split").body
   let assert Some(subject) = read_at(reading, source, "= p\n", 2, 1)
-  assert typedefs.pattern_types(pattern, subject, resolve)
+  assert typedefs.pattern_types(pattern, subject, resolve, registry)
     == [#("r", types.FnExpr([], int)), #("l", int)]
   assert read_at(reading, source, "#(l, r)", 2, 1) == Some(int)
   assert read_at(reading, source, "#(l, r)", 5, 1)
@@ -145,10 +146,41 @@ pub fn pattern_variables_take_their_types_from_the_subject_test() {
   let assert [glance.Assignment(pattern:, ..), _] =
     function(source, "unbox").body
   let assert Some(subject) = read_at(reading, source, "= box\n", 2, 3)
-  let assert [#("f", f)] = typedefs.pattern_types(pattern, subject, resolve)
+  let assert [#("f", f)] =
+    typedefs.pattern_types(pattern, subject, resolve, registry)
   let assert Some(read) = read_at(reading, source, "box\n  f\n", 6, 1)
   assert typedefs.agreed(f, Some(read))
     == Ok(types.FnExpr([], types.NamedExpr("gleam", "Nil", [])))
+}
+
+@external(erlang, "scope_test_ffi", "reductions")
+fn reductions() -> Int
+
+pub fn an_alias_chain_is_read_in_bounded_work_test() {
+  let chain =
+    list.fold(list.repeat(Nil, 10), #(0, "pub type A0 =\n  Int\n"), fn(acc, _) {
+      let last = "A" <> int.to_string(acc.0)
+      let alias = "pub type A" <> int.to_string(acc.0 + 1) <> " =\n  #("
+      #(
+        acc.0 + 1,
+        acc.1 <> alias <> string.join(list.repeat(last, 4), ", ") <> ")\n",
+      )
+    }).1
+  let text = chain <> "pub type Box {\n  Big(x: A10)\n}\n"
+  let assert Ok(module) = glance.module(text)
+  let before = reductions()
+  let registry = typedefs.from_module("app", module, types.every_target())
+  let _ = typedefs.kinds(registry)
+  assert reductions() - before < 100_000
+  // A pattern over a field past the expansion bound derives nothing.
+  let assert [glance.Assignment(pattern:, ..)] =
+    function("fn f(b) {\n  let Big(x: v) = b\n}\n", "f").body
+  let constructors = typedefs.constructors(registry)
+  let resolve = fn(_, name) {
+    types.constructor_on(constructors, "app", name, types.every_target())
+  }
+  let subject = types.NamedExpr("app", "Box", [])
+  assert typedefs.pattern_types(pattern, subject, resolve, registry) == []
 }
 
 pub fn a_use_callback_takes_the_slot_its_labels_leave_test() {
@@ -166,7 +198,12 @@ pub fn a_use_callback_takes_the_slot_its_labels_leave_test() {
   let assert Some(callee) = read_at(reading, source, "pairs()", 0, 5)
   let assert Ok(callback) = typedefs.use_callback_type(callee, [None], [])
   let assert Ok(tuple) = typedefs.parameter_at(callback, 0)
-  assert typedefs.pattern_types(pattern, tuple, fn(_, _) { Error(Nil) })
+  assert typedefs.pattern_types(
+      pattern,
+      tuple,
+      fn(_, _) { Error(Nil) },
+      typedefs.empty(),
+    )
     == [#("a", int), #("b", string_type)]
   assert read_at(reading, source, "#(b, a)", 2, 1) == Some(string_type)
   // Labels that are not one per parameter, a repeated or unknown label, two
@@ -207,7 +244,12 @@ pub fn f(x) {\n  let Box(run: v) = x\n}\n"
   assert #(on_erlang.module, on_javascript.module) == #("app/a", "app/b")
   let assert [glance.Assignment(pattern:, ..)] = function(text, "f").body
   let subject = types.NamedExpr("app/b", "Box", [])
-  assert typedefs.pattern_types(pattern, subject, fn(_, _) { Ok(on_javascript) })
+  assert typedefs.pattern_types(
+      pattern,
+      subject,
+      fn(_, _) { Ok(on_javascript) },
+      typedefs.empty(),
+    )
     == [#("v", string_type)]
   // A qualified pattern names the module even where a local shadows it.
   let text = "import app/a\npub fn g(a) {\n  let a.Box(run: w) = a\n}\n"
@@ -220,6 +262,7 @@ pub fn f(x) {\n  let Box(run: v) = x\n}\n"
       pattern,
       types.NamedExpr("app/a", "Box", []),
       fn(alias, name) { extract.resolved_constructor(context, alias, name) },
+      typedefs.empty(),
     )
     == [#("w", int)]
 }

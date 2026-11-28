@@ -273,3 +273,22 @@ pub fn a_constructor_another_module_defines_on_one_target_is_not_wired_test() {
     )
   assert violations != []
 }
+
+pub fn an_alias_over_a_per_target_import_reads_the_runs_own_test() {
+  let source =
+    "@target(erlang)\nimport probe/erl_payload as selected\n\n@target(javascript)\nimport probe/js_payload as selected\n\nimport probe/ffi\n\npub type Alias =\n  selected.Payload\n\npub type Box {\n  Box(held: Alias)\n}\n\n@target(javascript)\n@external(javascript, \"./probe_ffi.mjs\", \"consume\")\npub fn consume(box: Box) -> Nil\n\n@target(javascript)\npub fn main() -> Nil {\n  consume(Box(selected.Payload(ffi.shout)))\n}\n"
+  let #(lines, violations) =
+    layout("alias_import", True, "assume probe.consume : []\n" <> main_check, [
+      #(
+        "src/probe/erl_payload.gleam",
+        "pub type Payload {\n  Payload(value: Int)\n}\n",
+      ),
+      #(
+        "src/probe/js_payload.gleam",
+        "pub type Payload {\n  Payload(value: fn() -> Nil)\n}\n",
+      ),
+      #("src/probe.gleam", source),
+    ])
+  assert lines == ["effects probe.main : [Stdout]"]
+  assert list.length(violations) == 1
+}
