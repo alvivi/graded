@@ -169,8 +169,12 @@ pub fn a_use_callback_takes_the_slot_its_labels_leave_test() {
   assert typedefs.pattern_types(pattern, tuple, fn(_, _) { Error(Nil) })
     == [#("a", int), #("b", string_type)]
   assert read_at(reading, source, "#(b, a)", 2, 1) == Some(string_type)
-  // A repeated or unknown label, two free slots, or a free slot that is no
-  // function places no callback.
+  // Labels that are not one per parameter, a repeated or unknown label, two
+  // free slots, or a free slot that is no function place no callback.
+  let nil = types.NamedExpr("gleam", "Nil", [])
+  let callee = types.FnExpr([types.FnExpr([], nil), int], nil)
+  assert typedefs.use_callback_type(callee, [Some("callback")], [])
+    == Error(Nil)
   use call <- list.each([
     "with(base: 1, base: 2)", "with(other: 1)", "with()", "with(callback: f)",
   ])
