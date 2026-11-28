@@ -13,8 +13,10 @@ import gleam/dict.{type Dict}
 import gleam/int
 import gleam/list
 import gleam/option.{None, Some}
+import gleam/pair
 import gleam/result
 import gleam/set.{type Set}
+import gleam/string
 import graded/internal/extract
 import graded/internal/typeinfo
 import graded/internal/types.{
@@ -110,16 +112,24 @@ pub type TypeDefinition {
 // Every definition of each name, one per `@target` variant: a module may
 // define a type once for Erlang and once for JavaScript.
 pub opaque type TypeRegistry {
-  TypeRegistry(definitions: Dict(#(String, String), List(TypeDefinition)))
+  TypeRegistry(
+    definitions: Dict(#(String, String), List(TypeDefinition)),
+    // The constructors of the definitions no target read builds, built on no
+    // target: no body reads them, and a field `check` still finds their labels.
+    excluded: Dict(#(String, String), List(Constructor)),
+  )
 }
 
 pub fn empty() -> TypeRegistry {
-  TypeRegistry(definitions: dict.new())
+  TypeRegistry(definitions: dict.new(), excluded: dict.new())
 }
 
 // The definitions of both; `b`'s win where both define one name.
 pub fn merge(a: TypeRegistry, b: TypeRegistry) -> TypeRegistry {
-  TypeRegistry(definitions: dict.merge(a.definitions, b.definitions))
+  TypeRegistry(
+    definitions: dict.merge(a.definitions, b.definitions),
+    excluded: dict.merge(a.excluded, b.excluded),
+  )
 }
 
 pub fn is_empty(registry: TypeRegistry) -> Bool {
@@ -208,36 +218,62 @@ pub fn from_module(
       scope
     }
   }
-  let alias_map = type_alias_map(module.type_aliases)
+  let #(customs, excluded) =
+    list.partition(module.custom_types, compiled(_, targets))
+  // The targets whose aliases a definition reads: those it is built on, or
+  // those it could be built on where no target read builds it.
+  let reach = fn(definition) {
+    let built = extract.compiled_targets(definition, targets)
+    case set.is_empty(built) {
+      True -> extract.compiled_targets(definition, types.every_target())
+      False -> built
+    }
+    |> set.to_list
+    |> list.sort(string.compare)
+  }
+  // The aliases built on each reach, as written and as resolved.
+  let views =
+    list.map(module.custom_types, reach)
+    |> list.unique
+    |> list.map(fn(reach) {
+      let visible =
+        list.filter(module.type_aliases, compiled(_, set.from_list(reach)))
+      #(reach, #(type_alias_map(visible), local_aliases(visible, scope_on)))
+    })
+    |> dict.from_list
+  let read = fn(definition: glance.Definition(glance.CustomType)) {
+    let glance.CustomType(name:, parameters:, variants:, opaque_:, ..) =
+      definition.definition
+    let built = extract.compiled_targets(definition, targets)
+    let #(alias_map, aliases) =
+      dict.get(views, reach(definition))
+      |> result.unwrap(#(dict.new(), dict.new()))
+    let scope = Scope(..scope_on(built), parameters: set.from_list(parameters))
+    let read_field = field(_, scope, alias_map, aliases)
+    #(
+      #(module_path, name),
+      list.index_map(variants, fn(variant, index) {
+        types.Constructor(
+          module: module_path,
+          type_name: name,
+          parameters:,
+          opaque_:,
+          targets: built,
+          index:,
+          name: variant.name,
+          fields: list.map(variant.fields, read_field),
+        )
+      }),
+      parameters,
+    )
+  }
   let customs =
-    module.custom_types
-    |> list.filter(fn(definition) { compiled(definition, targets) })
-    |> list.map(fn(definition) {
-      let glance.CustomType(name:, parameters:, variants:, opaque_:, ..) =
-        definition.definition
-      let built = extract.compiled_targets(definition, targets)
-      let scope =
-        Scope(..scope_on(built), parameters: set.from_list(parameters))
-      let definition = case variants {
+    list.map(customs, fn(definition) {
+      let #(key, constructors, parameters) = read(definition)
+      #(key, case constructors {
         [] -> ExternalDefinition(parameters:)
-        variants ->
-          CustomDefinition(
-            parameters:,
-            constructors: list.index_map(variants, fn(variant, index) {
-              types.Constructor(
-                module: module_path,
-                type_name: name,
-                parameters:,
-                opaque_:,
-                targets: built,
-                index:,
-                name: variant.name,
-                fields: list.map(variant.fields, field(_, scope, alias_map)),
-              )
-            }),
-          )
-      }
-      #(#(module_path, name), definition)
+        constructors -> CustomDefinition(parameters:, constructors:)
+      })
     })
   let aliases =
     module.type_aliases
@@ -255,17 +291,50 @@ pub fn from_module(
         AliasDefinition(parameters:, aliased: resolve(aliased, scope)),
       )
     })
+  let grouped = fn(entries: List(#(#(String, String), a))) {
+    list.fold(list.reverse(entries), dict.new(), fn(acc, entry) {
+      dict.upsert(acc, entry.0, fn(existing) {
+        [entry.1, ..option.unwrap(existing, [])]
+      })
+    })
+  }
   TypeRegistry(
-    definitions: list.fold(
-      list.append(customs, aliases),
-      dict.new(),
-      fn(acc, entry) {
-        dict.upsert(acc, entry.0, fn(existing) {
-          list.append(option.unwrap(existing, []), [entry.1])
-        })
-      },
-    ),
+    definitions: grouped(list.append(customs, aliases)),
+    excluded: list.map(excluded, read)
+      |> list.flat_map(fn(entry) { list.map(entry.1, pair.new(entry.0, _)) })
+      |> grouped,
   )
+}
+
+// Each of `aliases` whose name no other of them defines differently, by name:
+// its parameters and the type it stands for.
+fn local_aliases(
+  aliases: List(glance.Definition(glance.TypeAlias)),
+  scope_on: fn(Set(String)) -> Scope,
+) -> Dict(String, #(List(String), TypeExpr)) {
+  list.fold(aliases, dict.new(), fn(acc, definition) {
+    let glance.TypeAlias(name:, parameters:, aliased:, ..) =
+      definition.definition
+    let scope =
+      Scope(
+        ..scope_on(extract.compiled_targets(definition, types.every_target())),
+        parameters: set.from_list(parameters),
+      )
+    let read = #(parameters, resolve(aliased, scope))
+    dict.upsert(acc, name, fn(seen) {
+      case seen {
+        None -> Ok(read)
+        Some(seen) if seen == Ok(read) -> seen
+        Some(_) -> Error(Nil)
+      }
+    })
+  })
+  |> dict.fold(dict.new(), fn(acc, name, read) {
+    case read {
+      Ok(read) -> dict.insert(acc, name, read)
+      Error(Nil) -> acc
+    }
+  })
 }
 
 // What a type name written anywhere in one module can refer to.
@@ -333,6 +402,7 @@ fn field(
   field: glance.VariantField,
   scope: Scope,
   alias_map: Dict(String, glance.Type),
+  aliases: Dict(String, #(List(String), TypeExpr)),
 ) -> types.ConstructorField {
   let #(label, item) = case field {
     glance.LabelledVariantField(item:, label:) -> #(Some(label), item)
@@ -340,7 +410,7 @@ fn field(
   }
   types.ConstructorField(
     label:,
-    type_: resolve(item, scope),
+    type_: expanded(resolve(item, scope), scope.module_path, aliases, 16),
     callable: case resolve_function_type(item, alias_map) {
       Ok(glance.FunctionType(_, parameters, _)) ->
         Some(types.CallableFieldSignature(
@@ -354,6 +424,34 @@ fn field(
       | Error(Nil) -> None
     },
   )
+}
+
+// `type_` with each of `module`'s `aliases` it names replaced by what it
+// stands for at the arguments written, `depth` levels deep.
+fn expanded(
+  type_: TypeExpr,
+  module: String,
+  aliases: Dict(String, #(List(String), TypeExpr)),
+  depth: Int,
+) -> TypeExpr {
+  use <- bool.guard(depth == 0, type_)
+  let inner = expanded(_, module, aliases, depth - 1)
+  case type_ {
+    NamedExpr(module: defining, name:, arguments:) ->
+      case defining == module, dict.get(aliases, name) {
+        True, Ok(#(parameters, aliased)) ->
+          case instantiate([aliased], parameters, arguments) {
+            Ok([type_]) -> inner(type_)
+            Ok(_) | Error(Nil) -> type_
+          }
+        True, Error(Nil) | False, _ ->
+          NamedExpr(defining, name, list.map(arguments, inner))
+      }
+    FnExpr(parameters:, return:) ->
+      FnExpr(list.map(parameters, inner), inner(return))
+    TupleExpr(elements:) -> TupleExpr(list.map(elements, inner))
+    ParamExpr(..) | VarExpr(..) | UnresolvedExpr -> type_
+  }
 }
 
 // The field types of `constructors`, all in one list.
@@ -374,6 +472,7 @@ pub fn constructors(registry: TypeRegistry) -> types.ConstructorRegistry {
       AliasDefinition(..) | ExternalDefinition(..) -> []
     }
   })
+  |> list.append(list.flatten(dict.values(registry.excluded)))
   |> types.constructor_registry
 }
 

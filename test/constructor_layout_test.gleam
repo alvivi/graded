@@ -131,7 +131,16 @@ pub fn a_field_check_weighs_a_site_at_its_own_targets_arity_test() {
   let erlang = "@target(erlang)\npub type Box {\n  Box(run: fn() -> Nil)\n}\n\n"
   let javascript =
     "@target(javascript)\npub type Box {\n  Box(run: fn(Int) -> Nil)\n}\n\n"
-  use definitions <- list.each([erlang <> javascript, javascript <> erlang])
+  // The same arities through a local alias defined once per target.
+  let aliased =
+    "@target(erlang)\npub type Run =\n  fn() -> Nil\n\n@target(javascript)\npub type Run =\n  fn(Int) -> Nil\n\n"
+    <> string.replace(erlang <> javascript, "fn() -> Nil)\n}", "Run)\n}")
+    |> string.replace("fn(Int) -> Nil)\n}", "Run)\n}")
+  use definitions <- list.each([
+    erlang <> javascript,
+    javascript <> erlang,
+    aliased,
+  ])
   let source =
     definitions
     <> "@target(javascript)\npub fn make() -> Box {\n  Box(run: fn(_) { ffi.shout() })\n}\n"
@@ -208,6 +217,25 @@ pub fn an_ungated_template_wires_a_call_on_its_callers_targets_test() {
 fn consumer(imports: String, source: String) -> #(String, String) {
   let quiet = "fn quiet() -> Nil {\n  Nil\n}\n\n"
   #("src/probe.gleam", imports <> "import probe/ffi\n\n" <> quiet <> source)
+}
+
+pub fn a_field_check_on_a_type_no_target_builds_keeps_its_warning_test() {
+  let directory =
+    support.write_fixture("/tmp/graded_layout_excluded", [
+      #("gleam.toml", "name = \"probe\"\ntarget = \"erlang\"\n"),
+      #("probe.graded", "check probe.BrowserBox.run : []\n"),
+      #(
+        "src/probe.gleam",
+        "@target(javascript)\npub type BrowserBox {\n  BrowserBox(run: fn() -> Nil)\n}\n\npub fn main() -> Nil {\n  Nil\n}\n",
+      ),
+    ])
+  let assert Ok(reports) = graded.run(directory)
+  support.cleanup(directory)
+  let assert [warning] = list.flat_map(reports, fn(report) { report.warnings })
+  assert string.contains(
+    warning,
+    "check probe.BrowserBox.run names a callable field nothing in this package constructs",
+  )
 }
 
 pub fn a_constructor_another_module_defines_on_one_target_is_not_wired_test() {
