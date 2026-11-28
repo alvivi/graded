@@ -615,12 +615,17 @@ pub fn pattern_types(
       }
       use #(argument, type_) <- list.flat_map(result.unwrap(fields, []))
       let expand = fn(type_) { expanded(registry, type_, 1000) }
-      case argument, result.try(type_, expand) |> result.map(pair.first) {
-        glance.ShorthandField(label:, ..), Ok(type_) -> [#(label, type_)]
-        glance.LabelledField(item:, ..), Ok(type_)
-        | glance.UnlabelledField(item:), Ok(type_)
-        -> inner(item, type_)
-        _, Error(Nil) -> []
+      case argument {
+        glance.LabelledField(item: glance.PatternDiscard(..), ..)
+        | glance.UnlabelledField(item: glance.PatternDiscard(..)) -> []
+        _ ->
+          case argument, result.try(type_, expand) |> result.map(pair.first) {
+            glance.ShorthandField(label:, ..), Ok(type_) -> [#(label, type_)]
+            glance.LabelledField(item:, ..), Ok(type_)
+            | glance.UnlabelledField(item:), Ok(type_)
+            -> inner(item, type_)
+            _, Error(Nil) -> []
+          }
       }
     }
     glance.PatternConcatenate(prefix_name:, rest_name:, ..), _ ->
