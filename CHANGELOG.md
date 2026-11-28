@@ -17,10 +17,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Imported constructors, a call to a factory or update function, and a field
   call on a value of the module's own type read their fields the same way.
 - A field `check` weighs each construction site on every target its body is
-  built on: `check app/a.Box.run : []` passed over an ungated function
+  built on, the targets where that Gleam body runs rather than a foreign
+  implementation: `check app/a.Box.run : []` passed over an ungated function
   building `Box(quiet, loud)` where the JavaScript definition puts `loud` in
   `run`, and now fails. A call to a factory or update function reads the
-  constructor it builds on the caller's target.
+  constructor it builds on the caller's target, and reaches the factory's copy
+  only on a target that copy is built on: where the layouts differ per target
+  and only JavaScript code calls the factory, the check passed and now reads
+  "could not prove" for its Erlang copy.
 
 ## [0.24.0] - 2026-11-27
 
