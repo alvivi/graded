@@ -23,12 +23,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   wiring. `check app/a.Box.run : []` passed over an ungated function building
   `Box(quiet, loud)` where the JavaScript definition puts `loud` in `run`, and
   now fails. Any other body is read once, on its own targets, an ungated one
-  through the Erlang definitions and imports. A call to a factory or update
-  function reads the constructor it builds on the caller's target, and
-  reaches the factory's copy only on that copy's own target: where the
-  factory's layout differs per target, or the factory is written twice under
-  `@target`, and only JavaScript code calls it, the check passed and now reads
-  "could not prove" for its Erlang copy.
+  read on several targets through the Erlang definitions and imports. A call
+  to a factory or update function reads the constructor it builds on the
+  caller's target, and reaches the factory's copy only on that copy's own
+  target: where the factory's layout differs per target, or the factory is
+  written twice under `@target`, and only JavaScript code calls it, the check
+  passed and now reads "could not prove" for its Erlang copy.
 
 ## [0.24.0] - 2026-11-27
 
