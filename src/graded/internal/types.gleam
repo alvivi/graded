@@ -1067,28 +1067,39 @@ pub type CallableFieldSignature {
 // (`make(logger: io.println)`) routes to the same fields as the positional one.
 pub type FactorySignature {
   FactorySignature(
-    // The wiring on the targets the factory's own body is read on, and on each
-    // target alone whose definition of the constructor wires it differently.
     fields: Dict(String, Int),
-    fields_on: Dict(String, Dict(String, Int)),
     param_labels: Dict(String, Int),
     constructor: BuiltConstructor,
     // Whether the record a call builds holds the call's arguments and nothing
     // the factory fixes in its own body.
     coverage: ValueCoverage,
+    // The signature read on each target alone where it differs from this one,
+    // read on the targets the factory's own body is built on.
+    on: Dict(String, FactorySignature),
   )
 }
 
-// The wiring a call from a body built on `targets` reads off a factory.
-pub fn factory_fields(
+// The signature a call from a body built on `targets` reads: the one its
+// preferred target reads alone, else `signature`.
+pub fn factory_on(
   signature: FactorySignature,
   targets: Set(String),
-) -> Dict(String, Int) {
+) -> FactorySignature {
+  result.unwrap(alone_on(signature.on, targets), signature)
+}
+
+pub fn update_on(
+  signature: UpdateSignature,
+  targets: Set(String),
+) -> UpdateSignature {
+  result.unwrap(alone_on(signature.on, targets), signature)
+}
+
+fn alone_on(on: Dict(String, a), targets: Set(String)) -> Result(a, Nil) {
   case set.to_list(preferred_targets(targets)) {
-    [target] -> dict.get(signature.fields_on, target)
+    [target] -> dict.get(on, target)
     _ -> Error(Nil)
   }
-  |> result.unwrap(signature.fields)
 }
 
 // The constructor a factory or update template builds: the module that defines
@@ -1119,6 +1130,8 @@ pub type UpdateSignature {
     param_labels: Dict(String, Int),
     constructor: BuiltConstructor,
     coverage: UpdateCoverage,
+    // As a factory's.
+    on: Dict(String, UpdateSignature),
   )
 }
 
