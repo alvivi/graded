@@ -1317,6 +1317,7 @@ fn field_check_results(
             site: Some(template.site),
           )
         })
+        |> list.unique
       case list.append(report.findings, uncalled) {
         [] -> acc
         found -> dict.insert(acc, gleam_path, found)
