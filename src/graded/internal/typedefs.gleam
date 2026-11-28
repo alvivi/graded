@@ -228,11 +228,11 @@ pub fn from_module(
   let #(customs, excluded) =
     list.partition(module.custom_types, compiled(_, targets))
   // The targets whose aliases a definition reads: those it is built on, or
-  // those it could be built on where no target read builds it.
+  // every target where no target read builds it.
   let reach = fn(definition) {
     let built = extract.compiled_targets(definition, targets)
     case set.is_empty(built) {
-      True -> extract.compiled_targets(definition, types.every_target())
+      True -> types.every_target()
       False -> built
     }
     |> set.to_list
