@@ -1080,25 +1080,15 @@ pub type FactorySignature {
 }
 
 // The signature a call from a body built on `targets` reads: the one its
-// preferred target reads alone, else `signature`.
-pub fn factory_on(
-  signature: FactorySignature,
+// preferred target reads alone in `on`, else `signature`.
+pub fn signature_on(
+  on: Dict(String, a),
+  signature: a,
   targets: Set(String),
-) -> FactorySignature {
-  result.unwrap(alone_on(signature.on, targets), signature)
-}
-
-pub fn update_on(
-  signature: UpdateSignature,
-  targets: Set(String),
-) -> UpdateSignature {
-  result.unwrap(alone_on(signature.on, targets), signature)
-}
-
-fn alone_on(on: Dict(String, a), targets: Set(String)) -> Result(a, Nil) {
+) -> a {
   case set.to_list(preferred_targets(targets)) {
-    [target] -> dict.get(on, target)
-    _ -> Error(Nil)
+    [target] -> dict.get(on, target) |> result.unwrap(signature)
+    _ -> signature
   }
 }
 

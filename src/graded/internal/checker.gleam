@@ -5682,11 +5682,11 @@ fn template_of(
 ) -> Option(Template) {
   case factory, update {
     Ok(factory), _ -> {
-      let factory = types.factory_on(factory, targets)
+      let factory = types.signature_on(factory.on, factory, targets)
       Some(Template(factory.constructor, factory.fields, factory.param_labels))
     }
     Error(Nil), Ok(update) -> {
-      let update = types.update_on(update, targets)
+      let update = types.signature_on(update.on, update, targets)
       Some(Template(update.constructor, update.fields, update.param_labels))
     }
     Error(Nil), Error(Nil) -> None
