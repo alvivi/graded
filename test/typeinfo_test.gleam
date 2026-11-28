@@ -944,15 +944,9 @@ fn skips(entries: List(#(#(Int, Int), String))) -> Dict(#(Int, Int), String) {
 
 const gated_source =
   "pub const limit = 3
-
-pub fn apply(f, x) {
-  f(x)
-}
-
+pub fn apply(f, x) { f(x) }
 @target(javascript)
-pub fn only_js() {
-  apply(fn(y) { y }, 1)
-}
+pub fn only_js() { apply(fn(y) { y }, 1) }
 "
 
 fn gated_reading(
