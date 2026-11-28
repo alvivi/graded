@@ -1097,7 +1097,8 @@ module's own type read the fields of the definition built on the targets of the
 body that writes them: a package naming both targets reads each target's
 definition on that target, and one naming neither reads the Erlang definition,
 save in a body `@target` keeps to JavaScript. A field `check` weighs each
-construction site on every target its body is built on, reading there the
+construction site on every target its body is built on (where that Gleam body
+runs, not where a foreign implementation replaces it), reading there the
 constructor a name binds, its fields, and the wiring and constructor of a
 factory or update function the site calls; it passes only where the site
 passes on each.
