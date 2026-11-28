@@ -156,11 +156,12 @@ pub fn evidence_of(
   module: glance.Module,
   target: girard.Target,
 ) -> ModuleEvidence {
+  let kept = kept_definitions(module, target)
   let #(skipped, unlocated) =
     list.fold(result.skipped, #(dict.new(), []), fn(acc, entry) {
       let #(skipped, unlocated) = acc
       let #(name, error) = entry
-      case locate_definition(module, target, name) {
+      case dict.get(kept, name) {
         Ok(span) -> #(dict.insert(skipped, span, skip_bucket(error)), unlocated)
         Error(Nil) -> #(skipped, [#(name, skip_bucket(error)), ..unlocated])
       }
@@ -183,17 +184,6 @@ pub fn evidence_of(
       set.insert(acc, #(definition.span.start, definition.span.end))
     }),
   )
-}
-
-// The span of the definition named `name` that the run's target keeps; a name
-// matching none — girard named a definition this module does not declare —
-// answers `Error(Nil)` and the skip stays unlocated.
-fn locate_definition(
-  module: glance.Module,
-  target: girard.Target,
-  name: String,
-) -> Result(#(Int, Int), Nil) {
-  dict.get(kept_definitions(module, target), name)
 }
 
 // Whether the run's target compiles this definition — girard's own `@target`
