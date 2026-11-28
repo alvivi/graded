@@ -166,21 +166,22 @@ pub fn an_alias_chain_is_read_in_bounded_work_test() {
         acc.1 <> alias <> string.join(list.repeat(last, 4), ", ") <> ")\n",
       )
     }).1
-  let text = chain <> "pub type Box {\n  Big(x: A10)\n}\n"
+  let text = chain <> "pub type Box {\n  Big(A10, A10, A10, A10, x: A10)\n}\n"
   let assert Ok(module) = glance.module(text)
+  // A pattern over a field past the expansion bound derives nothing, and
+  // expands no field it leaves out.
+  let assert [glance.Assignment(pattern:, ..)] =
+    function("fn f(b) {\n  let Big(x: v, ..) = b\n}\n", "f").body
   let before = reductions()
   let registry = typedefs.from_module("app", module, types.every_target())
   let _ = typedefs.kinds(registry)
-  assert reductions() - before < 100_000
-  // A pattern over a field past the expansion bound derives nothing.
-  let assert [glance.Assignment(pattern:, ..)] =
-    function("fn f(b) {\n  let Big(x: v) = b\n}\n", "f").body
   let constructors = typedefs.constructors(registry)
   let resolve = fn(_, name) {
     types.constructor_on(constructors, "app", name, types.every_target())
   }
   let subject = types.NamedExpr("app", "Box", [])
   assert typedefs.pattern_types(pattern, subject, resolve, registry) == []
+  assert reductions() - before < 100_000
 }
 
 pub fn a_use_callback_takes_the_slot_its_labels_leave_test() {

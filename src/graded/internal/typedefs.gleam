@@ -609,16 +609,13 @@ pub fn pattern_types(
           built.parameters,
           type_arguments,
         ))
-        let types =
-          list.map(types, fn(type_) {
-            result.map(expanded(registry, type_, 1000), pair.first)
-          })
         let labels = list.map(built.fields, fn(field) { field.label })
         use #(slots, _free) <- result.map(placement(arguments, labels))
         list.zip(arguments, list.map(slots, extract.at(types, _)))
       }
       use #(argument, type_) <- list.flat_map(result.unwrap(fields, []))
-      case argument, result.flatten(type_) {
+      let expand = fn(type_) { expanded(registry, type_, 1000) }
+      case argument, result.try(type_, expand) |> result.map(pair.first) {
         glance.ShorthandField(label:, ..), Ok(type_) -> [#(label, type_)]
         glance.LabelledField(item:, ..), Ok(type_)
         | glance.UnlabelledField(item:), Ok(type_)
@@ -647,7 +644,8 @@ pub fn pattern_types(
 }
 
 // `type_` with each alias `registry` defines one way replaced by what it
-// stands for, beside the steps left of `budget`: `Error(Nil)` past it.
+// stands for, beside the steps left of `budget`: `Error(Nil)` past it. A step
+// substitutes into the alias as written, at that alias's size.
 fn expanded(
   registry: TypeRegistry,
   type_: TypeExpr,
