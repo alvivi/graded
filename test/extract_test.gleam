@@ -1205,6 +1205,15 @@ fn own_constructors(
   typedefs.constructors(typedefs.from_module(path, module, types.every_target()))
 }
 
+pub fn a_tail_another_module_builds_on_one_target_awaits_labels_test() {
+  let assert Ok(module) =
+    glance.module(
+      "@target(erlang)\nimport dep/model.{type Box, Box}\n\n@target(javascript)\npub type Box {\n  Box(run: fn() -> Nil)\n}\n\npub fn make(a: fn() -> Nil) -> Box {\n  Box(a)\n}\n",
+    )
+  let context = own_context(module, "dep")
+  assert extract.awaits_declared_labels(module, context, types.every_target())
+}
+
 pub fn construction_records_a_same_module_constructor_test() {
   constructions_of(
     "pub type Handler {

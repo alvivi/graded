@@ -5589,6 +5589,7 @@ fn template_calls(
             call.name.module,
             call.name.function,
           )),
+          context.targets,
         ),
         call.span,
         extracted,
@@ -5609,6 +5610,7 @@ fn template_calls(
             template_of(
               dict.get(context.factories, call.function),
               dict.get(context.updates, call.function),
+              context.targets,
             )
         },
         call.span,
@@ -5623,12 +5625,13 @@ fn template_calls(
 fn template_of(
   factory: Result(types.FactorySignature, Nil),
   update: Result(types.UpdateSignature, Nil),
+  targets: Set(String),
 ) -> Option(Template) {
   case factory, update {
     Ok(factory), _ ->
       Some(Template(
         constructor: factory.constructor,
-        fields: factory.fields,
+        fields: types.factory_fields(factory, targets),
         param_labels: factory.param_labels,
       ))
     Error(Nil), Ok(update) ->

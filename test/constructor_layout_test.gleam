@@ -127,24 +127,6 @@ pub fn an_imported_constructor_reads_its_definitions_layout_test() {
   assert lines == ["effects probe.main : [Stdout]"]
 }
 
-pub fn factory_and_update_templates_read_their_definitions_layout_test() {
-  let templates =
-    "@target(javascript)\npub fn make(a: fn() -> Nil, b: fn() -> Nil) -> Box {\n  Box(a, b)\n}\n\n"
-    <> "@target(javascript)\npub fn with_run(box: Box, run: fn() -> Nil) -> Box {\n  Box(..box, run:)\n}\n\n"
-  use body <- list.each([
-    "let box = make(quiet, ffi.shout)\n  box.run()",
-    "let box = with_run(Box(ffi.shout, quiet), quiet)\n  box.idle()",
-  ])
-  let source =
-    boxes(True, True)
-    <> templates
-    <> "@target(javascript)\npub fn main() -> Nil {\n  "
-    <> body
-    <> "\n}\n"
-  let #(lines, _violations) = layout("templates", False, "", probe(source))
-  assert lines == ["effects probe.main : [Stdout]"]
-}
-
 pub fn a_field_check_weighs_a_site_at_its_own_targets_arity_test() {
   let erlang = "@target(erlang)\npub type Box {\n  Box(run: fn() -> Nil)\n}\n\n"
   let javascript =
@@ -156,4 +138,97 @@ pub fn a_field_check_weighs_a_site_at_its_own_targets_arity_test() {
   let assert #(_, [violation]) =
     layout("arity", False, "check probe.Box.run : fn(x) -> []\n", probe(source))
   assert string.contains(violation, "make wires probe.Box.run with effects")
+}
+
+pub fn an_ungated_template_wires_a_call_on_its_callers_targets_test() {
+  let templates =
+    "pub fn make(a: fn() -> Nil, b: fn() -> Nil) -> M.Box {\n  M.Box(a, b)\n}\n\npub fn with_run(box: M.Box, run: fn() -> Nil) -> M.Box {\n  M.Box(..box, run:)\n}\n\n"
+  let flags = [True, False]
+  // A JavaScript-gated main, an ungated one, an ungated one in a package
+  // naming both targets, and a gated main calling templates gated with it.
+  use #(gated, both_targets, gated_templates) <- list.each([
+    #(True, False, False),
+    #(False, False, False),
+    #(False, True, False),
+    #(True, False, True),
+  ])
+  use erlang_first <- list.each(flags)
+  use dependency <- list.each(flags)
+  use factory <- list.each(flags)
+  let main = case factory {
+    True ->
+      "pub fn main() -> Nil {\n  let box = B.make(quiet, ffi.shout)\n  box.run()\n}\n"
+    False ->
+      "pub fn main() -> Nil {\n  let box = B.with_run(M.Box(ffi.shout, quiet), quiet)\n  box.idle()\n}\n"
+  }
+  let main = case gated {
+    True -> "@target(javascript)\n" <> main
+    False -> main
+  }
+  let templates = case gated_templates {
+    True -> string.replace(templates, "pub fn", "@target(javascript)\npub fn")
+    False -> templates
+  }
+  let #(spec, files) = case dependency {
+    True -> #(
+      "assume dep/build.make(a: [a], b: [b]) : [] where runs : []\nassume dep/build.with_run(box: [x], run: [r]) : [] where runs : []\n",
+      [
+        #("build/packages/dep/src/dep/model.gleam", boxes(erlang_first, True)),
+        #(
+          "build/packages/dep/src/dep/build.gleam",
+          "import dep/model\n\n" <> string.replace(templates, "M.", "model."),
+        ),
+        consumer(
+          "import dep/build\nimport dep/model\n",
+          string.replace(main, "B.", "build.") |> string.replace("M.", "model."),
+        ),
+      ],
+    )
+    False -> #(
+      "",
+      probe(
+        boxes(erlang_first, True)
+        <> string.replace(templates <> main, "M.", "")
+        |> string.replace("B.", ""),
+      ),
+    )
+  }
+  let #(lines, violations) =
+    layout("caller_targets", both_targets, main_check <> spec, files)
+  let #(answer, violated) = case gated || both_targets {
+    True -> #("[Stdout]", 1)
+    False -> #("[]", 0)
+  }
+  assert lines == ["effects probe.main : " <> answer]
+  assert list.length(violations) == violated
+}
+
+// `probe`'s main module: `source` after `imports`, the foreign `shout`'s
+// module and a `quiet` function.
+fn consumer(imports: String, source: String) -> #(String, String) {
+  let quiet = "fn quiet() -> Nil {\n  Nil\n}\n\n"
+  #("src/probe.gleam", imports <> "import probe/ffi\n\n" <> quiet <> source)
+}
+
+pub fn a_constructor_another_module_defines_on_one_target_is_not_wired_test() {
+  let dep =
+    "@target(erlang)\nimport dep/model.{type Box, Box}\n\n@target(javascript)\npub type Box {\n  Box(run: fn() -> Nil, idle: fn() -> Nil)\n}\n\npub fn make(a: fn() -> Nil, b: fn() -> Nil) -> Box {\n  Box(a, b)\n}\n"
+  let #(_, violations) =
+    layout(
+      "owned_on_one_target",
+      False,
+      main_check <> "assume dep.make(a: [a], b: [b]) : [] where runs : []\n",
+      [
+        #(
+          "build/packages/dep/src/dep/model.gleam",
+          "pub type Box {\n  Box(idle: fn() -> Nil, run: fn() -> Nil)\n}\n",
+        ),
+        #("build/packages/dep/src/dep.gleam", dep),
+        consumer(
+          "import dep\n",
+          "pub fn main() -> Nil {\n  let box = dep.make(quiet, ffi.shout)\n  box.run()\n}\n",
+        ),
+      ],
+    )
+  assert violations != []
 }
