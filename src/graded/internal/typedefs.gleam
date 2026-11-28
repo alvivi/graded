@@ -702,9 +702,9 @@ pub fn pattern_types(
 
 // The type of the callback a `use` hands its callee, whose type at the call is
 // `callee`: the written `arguments` placed by `labels`, the callee's parameter
-// labels in order, the callback takes the first slot none of them took. A
-// callee with no labels — a field or a function value — takes each argument
-// by position.
+// labels in order, the callback takes the one slot none of them took, a
+// function. A callee with no labels — a field or a function value — takes each
+// argument by position.
 pub fn use_callback_type(
   callee: TypeExpr,
   labels: List(option.Option(String)),
@@ -715,14 +715,20 @@ pub fn use_callback_type(
     [] -> list.map(parameters, fn(_) { None })
     labels -> labels
   }
-  use #(_slots, free) <- result.try(placement(arguments, labels))
-  use slot <- result.try(list.first(free))
-  extract.at(parameters, slot)
+  case placement(arguments, labels) {
+    Ok(#(_slots, [slot])) ->
+      case extract.at(parameters, slot) {
+        Ok(FnExpr(..) as callback) -> Ok(callback)
+        Ok(_) | Error(Nil) -> Error(Nil)
+      }
+    Ok(_) | Error(Nil) -> Error(Nil)
+  }
 }
 
 // The slot each of `arguments` fills among `labels`' slots: a labelled one the
 // slot its label names, every other the next slot no label takes, in order;
-// beside the slots left free.
+// beside the slots left free. A label no slot or two arguments name places
+// nothing.
 fn placement(
   arguments: List(glance.Field(a)),
   labels: List(option.Option(String)),
@@ -736,6 +742,11 @@ fn placement(
         glance.UnlabelledField(..) -> Ok(None)
       }
     }),
+  )
+  let labelled = list.filter_map(taken, option.to_result(_, Nil))
+  use <- bool.guard(
+    list.length(list.unique(labelled)) != list.length(labelled),
+    Error(Nil),
   )
   let free =
     list.filter_map(slots, fn(entry) {
