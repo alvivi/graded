@@ -820,8 +820,18 @@ fn compare(
           )
       }
     })
+  let failed = case dict.get(answers, " infer") {
+    Ok(output) -> [
+      target <> ": infer failed:\n" <> string.concat(set.to_list(output)),
+    ]
+    Error(Nil) -> []
+  }
   let printed = dict.size(dict.delete(observed, "main"))
-  Outcome(list.append(failures, refuted), printed, list.length(cases))
+  Outcome(
+    list.flatten([failed, failures, refuted]),
+    printed,
+    list.length(cases),
+  )
 }
 
 // The functions among `functions` whose `check <function><claim>` line, one
@@ -1142,22 +1152,23 @@ export function ignore(_value) { return undefined; }
 "
 
 // What graded answers for each case, from the spec `infer` writes; where
-// `infer` fails, `main` answers that.
+// `infer` fails, its output under the key ` infer`.
 fn answers(graded: String, directory: String) -> Dict(String, Set(String)) {
   case infer(graded, directory) {
-    Ok(Nil) -> read(directory <> "/app.graded")
-    Error(_) -> "effects app.main : [infer failed]"
+    Error(output) -> dict.from_list([#(" infer", set.from_list([output]))])
+    Ok(Nil) ->
+      read(directory <> "/app.graded")
+      |> string.split("\n")
+      |> list.filter_map(fn(line) {
+        use rest <- result.try(case line {
+          "effects app." <> rest -> Ok(rest)
+          _ -> Error(Nil)
+        })
+        use #(function, effects) <- result.map(string.split_once(rest, " : "))
+        #(function, effect_labels(effects))
+      })
+      |> dict.from_list
   }
-  |> string.split("\n")
-  |> list.filter_map(fn(line) {
-    use rest <- result.try(case line {
-      "effects app." <> rest -> Ok(rest)
-      _ -> Error(Nil)
-    })
-    use #(function, effects) <- result.map(string.split_once(rest, " : "))
-    #(function, effect_labels(effects))
-  })
-  |> dict.from_list
 }
 
 fn effect_labels(effects: String) -> Set(String) {
@@ -1405,6 +1416,13 @@ fn result_clause_cases(graded: String, directory: String) -> Outcome {
       let controls = case checked(graded, directory, controls) {
         #(True, _) -> []
         #(False, _) -> ["erlang: a producer's inferred line failed as a check"]
+      }
+      // A quiet run whose `infer` cannot run still fails.
+      let controls = case
+        compare(graded <> "/missing", directory, "", [], dict.new()).failures
+      {
+        [] -> ["erlang: a failed infer passed a quiet run", ..controls]
+        [_, ..] -> controls
       }
       Outcome(
         ..outcome,
@@ -1796,11 +1814,16 @@ pub fn printer(label: Int) -> fn() -> Nil
   let committed = case infer(graded, absolute(root <> "/pairdep")) {
     Error(output) -> ["the dependency's spec did not regenerate:\n" <> output]
     Ok(Nil) -> {
-      let #(_, why) = command(graded, ["why", "app.case_1", directory])
+      let #(ran, why) = command(graded, ["why", "app.case_1", directory])
+      // Each contributor, read on JavaScript among other targets.
+      let on_javascript = fn(fragment) {
+        use line <- list.any(string.split(why, "\n"))
+        string.contains(line, fragment) && string.contains(line, "javascript")
+      }
       let provenance = case
-        string.contains(why, "value with effects [] (from path dependency")
-        && string.contains(
-          why,
+        ran
+        && on_javascript("value with effects [] (from path dependency")
+        && on_javascript(
           "value` returns to `app/ffi.run_any`, which may run it, with effects [L1]",
         )
       {
