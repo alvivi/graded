@@ -715,6 +715,7 @@ pub fn use_callback_type(
     [] -> list.map(parameters, fn(_) { None })
     labels -> labels
   }
+  use <- bool.guard(list.length(labels) != list.length(parameters), Error(Nil))
   case placement(arguments, labels) {
     Ok(#(_slots, [slot])) ->
       case extract.at(parameters, slot) {
