@@ -774,12 +774,6 @@ fn factory_signature(
   use #(constructor, alias, arguments) <- result.try(constructor_call_parts(
     tail,
   ))
-  // Resolve a qualified constructor's alias to its module path (so cross-module
-  // field-label routing matches), exactly as `classify_rhs` does.
-  let module = case alias {
-    Some(alias) -> dict.get(context.aliases, alias) |> option.from_result
-    None -> None
-  }
   // Reuse the constructor field-routing: classify the call in the scope in
   // effect at it, then keep the fields whose value is one of the function's
   // parameters — a name an earlier binding rebinds is not.
@@ -788,13 +782,42 @@ fn factory_signature(
     [] -> []
   }
   let env = pre_tail_env(init, function, context)
-  let #(fields, components) = case
-    classify_constructor(constructor, module, arguments, context, env)
-  {
-    BoundConstructor(fields:, components:, ..) -> #(fields, components)
-    _ -> #(dict.new(), [])
-  }
   let param_positions = param_position_map(function)
+  // The construction read on `context`'s targets: the fields wired to a
+  // parameter, and its components. A qualified constructor's alias resolves to
+  // its module path, exactly as `classify_rhs` does.
+  let wiring = fn(context: ImportContext) {
+    let module = case alias {
+      Some(alias) -> dict.get(context.aliases, alias) |> option.from_result
+      None -> None
+    }
+    let #(fields, components) = case
+      classify_constructor(constructor, module, arguments, context, env)
+    {
+      BoundConstructor(fields:, components:, ..) -> #(fields, components)
+      _ -> #(dict.new(), [])
+    }
+    #(
+      dict.fold(fields, dict.new(), fn(acc, label, value) {
+        case parameter_position(value, param_positions) {
+          Ok(position) -> dict.insert(acc, label, position)
+          Error(Nil) -> acc
+        }
+      }),
+      components,
+    )
+  }
+  let #(field_to_param, components) = wiring(context)
+  // Each target alone whose definition of the constructor wires the call
+  // differently.
+  let fields_on =
+    set.fold(context.targets, dict.new(), fn(acc, target) {
+      let #(fields, _) = wiring(imports_on(context, set.from_list([target])))
+      case fields == field_to_param {
+        True -> acc
+        False -> dict.insert(acc, target, fields)
+      }
+    })
   // The record a call builds holds the call's arguments and nothing else only
   // where every argument of the construction is one of the factory's own
   // parameters.
@@ -806,13 +829,6 @@ fn factory_signature(
     True -> types.WholeValue
     False -> types.PartialValue
   }
-  let field_to_param =
-    dict.fold(fields, dict.new(), fn(acc, label, value) {
-      case parameter_position(value, param_positions) {
-        Ok(position) -> dict.insert(acc, label, position)
-        Error(Nil) -> acc
-      }
-    })
   // The module the constructor is defined in — this one when the call is
   // unqualified, the alias's target when it is qualified. A constructor the
   // import context cannot place is not a template: no check could own its
@@ -827,6 +843,7 @@ fn factory_signature(
     False ->
       Ok(FactorySignature(
         fields: field_to_param,
+        fields_on:,
         param_labels: param_label_map(function),
         constructor: types.BuiltConstructor(
           module: defining_module,
@@ -846,16 +863,20 @@ fn factory_signature(
 // in hand; a scan that answers False derived everything it can.
 //
 // Over-approximate by design: it reads the tail's shape and not what routing
-// would make of it, so an extra module read is the worst it costs.
+// would make of it, so an extra module read is the worst it costs. A tail is
+// read on each target its definition is built on, since whether this module
+// defines the constructor it names can differ between them.
 pub fn awaits_declared_labels(
   module: Module,
   context: ImportContext,
   package_targets: Set(String),
 ) -> Bool {
-  public_functions(module, package_targets)
-  |> list.any(fn(definition) {
-    tail_awaits_declared_labels(definition.definition, context)
-  })
+  use definition <- list.any(public_functions(module, package_targets))
+  use target <- list.any(
+    set.to_list(compiled_targets(definition, package_targets)),
+  )
+  let context = imports_on(context, set.from_list([target]))
+  tail_awaits_declared_labels(definition.definition, context)
 }
 
 // One function's tail: a construction of another module's record — named
@@ -2390,7 +2411,7 @@ fn factory_construction(
   env: Env,
 ) -> Result(LocalBinding, Nil) {
   let args = classify_arguments(arguments, context, env, 0)
-  let fields = route_factory_fields(signature, args, env)
+  let fields = route_factory_fields(signature, context.targets, args, env)
   case dict.is_empty(fields) {
     True -> Error(Nil)
     // A factory routes only the fields it wires from its own parameters, so
@@ -2421,11 +2442,13 @@ fn argument_components(
 // `make(logger: io.println)` produce the same field wiring.
 fn route_factory_fields(
   signature: FactorySignature,
+  targets: Set(String),
   args: List(CallArgument),
   env: Env,
 ) -> Dict(String, ArgumentValue) {
   let by_position = args_by_position(signature.param_labels, args)
-  dict.fold(signature.fields, dict.new(), fn(acc, label, position) {
+  let fields = types.factory_fields(signature, targets)
+  dict.fold(fields, dict.new(), fn(acc, label, position) {
     case dict.get(by_position, position) {
       Ok(value) -> dict.insert(acc, label, field_value(value, env))
       Error(Nil) -> acc
@@ -4208,7 +4231,7 @@ fn factory_constructed_or_producer(
   env: Env,
 ) -> types.ArgumentValue {
   let args = classify_arguments(arguments, context, env, 0)
-  let fields = route_factory_fields(signature, args, env)
+  let fields = route_factory_fields(signature, context.targets, args, env)
   case dict.is_empty(fields) {
     True -> classify_call_producer(function, arguments, context, env)
     False ->

@@ -1064,13 +1064,28 @@ pub type CallableFieldSignature {
 // (`make(logger: io.println)`) routes to the same fields as the positional one.
 pub type FactorySignature {
   FactorySignature(
+    // The wiring on the targets the factory's own body is read on, and on each
+    // target alone whose definition of the constructor wires it differently.
     fields: Dict(String, Int),
+    fields_on: Dict(String, Dict(String, Int)),
     param_labels: Dict(String, Int),
     constructor: BuiltConstructor,
     // Whether the record a call builds holds the call's arguments and nothing
     // the factory fixes in its own body.
     coverage: ValueCoverage,
   )
+}
+
+// The wiring a call from a body built on `targets` reads off a factory.
+pub fn factory_fields(
+  signature: FactorySignature,
+  targets: Set(String),
+) -> Dict(String, Int) {
+  case set.to_list(preferred_targets(targets)) {
+    [target] -> dict.get(signature.fields_on, target)
+    _ -> Error(Nil)
+  }
+  |> result.unwrap(signature.fields)
 }
 
 // The constructor a factory or update template builds: the module that defines
