@@ -5201,7 +5201,8 @@ pub fn check_field_sites(
         // A body built on several targets is weighed on each alone wherever one
         // of them reads its sites differently: the constructor a bare name
         // binds, its layout and signature, and a template's wiring are each
-        // the ones built there. The value a site wires does not decide it.
+        // the ones built there. The value a site wires, and the targets a
+        // definition is built on, do not decide it.
         let whole = read(knowledge_base)
         let alone =
           option.unwrap(knowledge_base.active_targets, set.new())
@@ -5213,7 +5214,8 @@ pub fn check_field_sites(
           })
         let reads = fn(one: #(_, _, List(WiredField))) {
           use wired <- list.map(one.2)
-          WiredField(..wired, value: types.OtherExpression)
+          let built = types.Constructor(..wired.built, targets: set.new())
+          WiredField(..wired, value: types.OtherExpression, built:)
         }
         let split = list.any(alone, fn(one) { reads(one) != reads(whole) })
         let readings = case split {

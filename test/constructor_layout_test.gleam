@@ -307,14 +307,23 @@ pub fn a_field_check_weighs_a_site_on_every_target_its_body_is_built_on_test() {
   let kinds = ["make_loud wires", "main calls field `run`", "main wires"]
   let kinds = list.append(kinds, ["at labelled", "at pair", "sites wires"])
   assert list.map(kinds, count) == [1, 1, 1, 1, 1, 3]
-  // One `Box`, and a value two imports bind once per target.
+  // One `Box`, and a value two imports bind once per target; and in `probe/e`,
+  // two definitions of `Box` with one layout. Neither splits, as on the base.
   let source =
     "@target(erlang)\nimport probe/e as selected\n\n@target(javascript)\nimport probe/j as selected\n\npub type Box {\n  Box(run: fn() -> Nil)\n}\n\npub fn main() -> Nil {\n  let b = Box(selected.chosen)\n  b.run()\n}\n"
   let foreign =
     "@target(javascript)\n@external(javascript, \"./j.mjs\", \"chosen\")\npub fn chosen() -> Nil\n"
-  let e = #("src/probe/e.gleam", "pub fn chosen() -> Nil {\n  Nil\n}\n")
+  let same =
+    string.replace(
+      boxes(True, True),
+      "idle: fn() -> Nil, run",
+      "run: fn() -> Nil, idle",
+    )
+    <> "pub fn make(f: fn() -> Nil) -> Box {\n  Box(run: f, idle: quiet)\n}\n\npub fn bare(f: fn() -> Nil) -> Box {\n  Box(f, quiet)\n}\n\n@target(javascript)\npub fn main() -> Nil {\n  let _ = bare(quiet)\n  make(quiet).run()\n}\n"
+  let e = #("src/probe/e.gleam", "pub fn chosen() -> Nil {\n  Nil\n}\n" <> same)
   let files = [e, #("src/probe/j.gleam", foreign), #("src/probe.gleam", source)]
-  assert layout("invariant", False, "check probe.Box.run : []\n", files).1 == []
+  let spec = "check probe.Box.run : []\ncheck probe/e.Box.run : []\n"
+  assert layout("invariant", False, spec, files).1 == []
 }
 
 pub fn a_bare_constructor_binds_on_each_target_what_is_built_there_test() {
