@@ -2383,7 +2383,7 @@ fn lookup_factory_bare(
   context: ImportContext,
 ) -> Result(FactorySignature, Nil) {
   lookup_bare(name, env, context.factories, context.cross_factories, context)
-  |> result.map(types.factory_on(_, context.targets))
+  |> result.map(fn(f) { types.signature_on(f.on, f, context.targets) })
 }
 
 // The factory signature for a qualified callee `alias.name`.
@@ -2394,7 +2394,7 @@ fn lookup_factory_qualified(
   context: ImportContext,
 ) -> Result(FactorySignature, Nil) {
   lookup_qualified(alias, name, env, context.cross_factories, context)
-  |> result.map(types.factory_on(_, context.targets))
+  |> result.map(fn(f) { types.signature_on(f.on, f, context.targets) })
 }
 
 // The update signature for a bare callee.
@@ -2404,7 +2404,7 @@ fn lookup_update_bare(
   context: ImportContext,
 ) -> Result(UpdateSignature, Nil) {
   lookup_bare(name, env, context.updates, context.cross_updates, context)
-  |> result.map(types.update_on(_, context.targets))
+  |> result.map(fn(u) { types.signature_on(u.on, u, context.targets) })
 }
 
 // The update signature for a qualified callee `alias.name`.
@@ -2415,7 +2415,7 @@ fn lookup_update_qualified(
   context: ImportContext,
 ) -> Result(UpdateSignature, Nil) {
   lookup_qualified(alias, name, env, context.cross_updates, context)
-  |> result.map(types.update_on(_, context.targets))
+  |> result.map(fn(u) { types.signature_on(u.on, u, context.targets) })
 }
 
 // Build a `BoundConstructor` from a factory call: route each wired field to the
