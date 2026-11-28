@@ -35,8 +35,15 @@ pub fn from_girard(read: typeinfo.ReadType) -> TypeExpr {
   converted(read.type_, fn(id) { VarExpr(InstanceVariable(read.reading), id) })
 }
 
+// A definition's generalized type as its own body reads it, every variable in
+// the namespace of the reading behind it: what its parameters' types are
+// checked against the body's reads of them by.
+pub fn from_own_scheme(read: typeinfo.ReadScheme) -> TypeExpr {
+  from_girard(typeinfo.ReadType(read.reading, read.scheme.type_))
+}
+
 // A generalized type, the variables it quantifies apart from every instance a
-// reference makes of them.
+// reference makes of them: what `instantiation` reads a reference against.
 pub fn from_scheme(read: typeinfo.ReadScheme) -> TypeExpr {
   let quantified = set.from_list(read.scheme.vars)
   converted(read.scheme.type_, fn(id) {
@@ -546,7 +553,7 @@ fn resolve(type_: glance.Type, scope: Scope) -> TypeExpr {
 // the constructor registry.
 
 // The parameter at `position` of a function type: a top-level function's from
-// its scheme, a closure's from its recorded type.
+// its own scheme (`from_own_scheme`), a closure's from its recorded type.
 pub fn parameter_at(
   function: TypeExpr,
   position: Int,
@@ -619,7 +626,7 @@ fn zipped(
 // The type of each variable `pattern` binds, read off `subject`, the type of
 // the value it matches, and `constructor_of`, which resolves a constructor
 // pattern's name as the body reads it. A variable this cannot place is left
-// out.
+// out, and a bit array segment's binders are outside what it reads.
 pub fn pattern_types(
   pattern: glance.Pattern,
   subject: TypeExpr,

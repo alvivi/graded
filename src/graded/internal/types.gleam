@@ -143,7 +143,10 @@ pub type VarNamespace {
 
 // One girard run's reading of one module. girard numbers type variables
 // afresh per module and per run, so a variable's id means something only
-// beside the reading that recorded it.
+// beside the reading that recorded it. Readings compare and merge within one
+// analysis, which runs each module once per target: another analysis's run of
+// that module on that target is an equal `Reading`. The `Reading("", "")` of
+// a module girard never saw holds no typed entry.
 pub type Reading {
   Reading(module: String, target: String)
 }
