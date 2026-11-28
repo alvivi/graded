@@ -5201,7 +5201,7 @@ pub fn check_field_sites(
         // A body built on several targets is weighed on each alone wherever one
         // of them reads its sites differently: the constructor a bare name
         // binds, its layout and signature, and a template's wiring are each
-        // the ones built there.
+        // the ones built there. The value a site wires does not decide it.
         let whole = read(knowledge_base)
         let alone =
           option.unwrap(knowledge_base.active_targets, set.new())
@@ -5211,7 +5211,11 @@ pub fn check_field_sites(
             |> effects.with_active_targets(knowledge_base, _)
             |> read
           })
-        let split = list.any(alone, fn(one) { one.2 != whole.2 })
+        let reads = fn(one: #(_, _, List(WiredField))) {
+          use wired <- list.map(one.2)
+          WiredField(..wired, value: types.OtherExpression)
+        }
+        let split = list.any(alone, fn(one) { reads(one) != reads(whole) })
         let readings = case split {
           True -> alone
           False -> [whole]
@@ -5311,7 +5315,8 @@ fn function_field_sites(
             FieldTemplate(..template, targets:)
           }),
           called: case wired.through {
-            Some(callee) -> set.map(targets, fn(target) { #(callee, target) })
+            Some(#(callee, _)) ->
+              set.map(targets, fn(target) { #(callee, target) })
             None -> set.new()
           },
           touched: set.from_list([wired.check.path]),
@@ -5351,10 +5356,12 @@ type WiredField {
     signature: types.CallableFieldSignature,
     value: types.ArgumentValue,
     site: types.ConstructionSite,
-    // The template this value came through, `None` for a direct construction.
-    // A value wired from a parameter of the enclosing function is the
-    // template's own business, not the construction's.
-    through: Option(String),
+    // The template this value came through and its wiring, `None` for a
+    // direct construction. A value wired from a parameter of the enclosing
+    // function is the template's own business, not the construction's.
+    through: Option(#(String, Template)),
+    // The definition the site reads.
+    built: types.Constructor,
   )
 }
 
@@ -5366,15 +5373,15 @@ fn constructed_fields(
   context: ImportContext,
 ) -> List(WiredField) {
   use construction <- list.flat_map(extracted.constructions)
-  use #(check, signature, site) <- list.flat_map(matching_checks(
+  use wired <- list.flat_map(matching_checks(
     construction.constructor,
     checks,
     context,
     enclosing,
     construction.span,
   ))
-  case dict.get(construction.fields, check.field) {
-    Ok(value) -> [WiredField(check:, signature:, value:, site:, through: None)]
+  case dict.get(construction.fields, wired.check.field) {
+    Ok(value) -> [WiredField(..wired, value:)]
     Error(Nil) -> []
   }
 }
@@ -5390,42 +5397,37 @@ fn template_fields(
   module_path: String,
 ) -> List(WiredField) {
   use call <- list.flat_map(template_calls(extracted, context, module_path))
-  use #(check, signature, site) <- list.flat_map(matching_checks(
+  use wired <- list.flat_map(matching_checks(
     call.constructor,
     checks,
     context,
     enclosing,
     call.span,
   ))
-  case dict.get(call.fields, check.field) {
+  let template = Template(call.constructor, call.fields, call.param_labels)
+  case dict.get(call.fields, wired.check.field) {
     Error(Nil) -> []
     Ok(position) ->
       case template_argument(call.arguments, position, call.param_labels) {
         Some(value) -> [
-          WiredField(
-            check:,
-            signature:,
-            value:,
-            site:,
-            through: Some(call.callee),
-          ),
+          WiredField(..wired, value:, through: Some(#(call.callee, template))),
         ]
         None -> []
       }
   }
 }
 
-// The checks one constructor's sites answer to, each with the callable
-// signature of the variant actually built, as the definition built on the
-// body's targets states it. A label callable in some variants and not this one
-// is not this check's business.
+// The fields one constructor's sites wire into checked fields, each value yet
+// unread: each check with the callable signature of the variant actually built,
+// as the definition built on the body's targets states it. A label callable in
+// some variants and not this one is not this check's business.
 fn matching_checks(
   built: types.BuiltConstructor,
   checks: List(FieldCheck),
   context: ImportContext,
   enclosing: String,
   span: Span,
-) -> List(#(FieldCheck, types.CallableFieldSignature, types.ConstructionSite)) {
+) -> List(WiredField) {
   case
     types.constructor_on(
       context.constructors,
@@ -5454,7 +5456,15 @@ fn matching_checks(
       )
       list.find_map(constructor.fields, fn(field) {
         case field.label == Some(check.field), field.callable {
-          True, Some(signature) -> Ok(#(check, signature, site))
+          True, Some(signature) ->
+            Ok(WiredField(
+              check:,
+              signature:,
+              value: types.OtherExpression,
+              site:,
+              through: None,
+              built: constructor,
+            ))
           True, None | False, _ -> Error(Nil)
         }
       })
