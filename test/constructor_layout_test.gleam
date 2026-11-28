@@ -223,22 +223,32 @@ fn consumer(imports: String, source: String) -> #(String, String) {
 }
 
 pub fn a_field_check_on_a_type_no_target_builds_keeps_its_warning_test() {
+  let handler =
+    "@target(erlang)\npub type Handler =\n  Int\n\n@target(javascript)\npub type Handler =\n  fn() -> Nil\n\n"
+  use #(field, prefix, warned) <- list.each([
+    #(
+      "fn() -> Nil",
+      "",
+      "names a callable field nothing in this package constructs",
+    ),
+    #("Handler", handler, "names a field no variant makes callable"),
+  ])
   let directory =
     support.write_fixture("/tmp/graded_layout_excluded", [
       #("gleam.toml", "name = \"probe\"\ntarget = \"erlang\"\n"),
       #("probe.graded", "check probe.BrowserBox.run : []\n"),
       #(
         "src/probe.gleam",
-        "@target(javascript)\npub type BrowserBox {\n  BrowserBox(run: fn() -> Nil)\n}\n\npub fn main() -> Nil {\n  Nil\n}\n",
+        prefix
+          <> "@target(javascript)\npub type BrowserBox {\n  BrowserBox(run: "
+          <> field
+          <> ")\n}\n\npub fn main() -> Nil {\n  Nil\n}\n",
       ),
     ])
   let assert Ok(reports) = graded.run(directory)
   support.cleanup(directory)
   let assert [warning] = list.flat_map(reports, fn(report) { report.warnings })
-  assert string.contains(
-    warning,
-    "check probe.BrowserBox.run names a callable field nothing in this package constructs",
-  )
+  assert string.contains(warning, "check probe.BrowserBox.run " <> warned)
 }
 
 pub fn a_constructor_another_module_defines_on_one_target_is_not_wired_test() {
