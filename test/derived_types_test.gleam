@@ -169,6 +169,14 @@ pub fn a_use_callback_takes_the_slot_its_labels_leave_test() {
   assert typedefs.pattern_types(pattern, tuple, fn(_, _) { Error(Nil) })
     == [#("a", int), #("b", string_type)]
   assert read_at(reading, source, "#(b, a)", 2, 1) == Some(string_type)
+  // A repeated or unknown label, two free slots, or a free slot that is no
+  // function places no callback.
+  use call <- list.each([
+    "with(base: 1, base: 2)", "with(other: 1)", "with()", "with(callback: f)",
+  ])
+  let assert [glance.Expression(glance.Call(arguments:, ..))] =
+    function("fn x() {\n  " <> call <> "\n}\n", "x").body
+  assert typedefs.use_callback_type(with, labels, arguments) == Error(Nil)
 }
 
 pub fn a_constructor_resolves_through_the_import_its_body_reads_test() {
