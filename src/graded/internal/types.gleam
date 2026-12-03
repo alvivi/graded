@@ -1265,11 +1265,13 @@ pub type ConstructorIdentity {
 }
 
 // Which step of the gate that derives a producer's returned operator failed.
-// Only `ReturnIsNotAFunction` proves the author wrong; the other two say the
+// Only `ReturnIsNotAFunction` proves the author wrong; the other says the
 // operator could not be derived, which is an analysis limit.
 pub type ReturnedOperatorReason {
-  NoReturnAnnotation
+  // The function's return type is proven not to be a function.
   ReturnIsNotAFunction
+  // What it returns does not resolve to a function graded can follow, or its
+  // return type is neither written nor inferred.
   UnresolvedReturnTail
 }
 

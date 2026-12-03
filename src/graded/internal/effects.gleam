@@ -2095,7 +2095,7 @@ pub fn with_inferred_params(
 // `Provenance`, to avoid confusion with `types.ReturnProvenance` (return-value
 // field provenance, an unrelated concept).
 pub type SummaryOrigin {
-  // Produced by this run's `compute_returned_operator` — Fix-D-sanitized, so its
+  // Produced by this run's `callable_view` — Fix-D-sanitized, so its
   // free vars ⊆ the producer's fn-typed params; safe to synthesize/bind.
   Fresh
   // Read from a `where returns` clause on an `effects` line, carrying that

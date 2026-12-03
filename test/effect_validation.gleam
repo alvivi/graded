@@ -1662,6 +1662,12 @@ fn result_clause_cases(graded: String, directory: String) -> Outcome {
       "fn call_3(f: fn() -> Nil, _n: Int) -> Nil {\n  f()\n}\n\npub fn make_3() -> fn(Int) -> Nil {\n  call_3(leaf_3, _)\n}\n\n",
       "",
     ),
+    Case(
+      "an unannotated producer",
+      "make_4()()",
+      "pub fn make_4() {\n  leaf_4\n}\n\n",
+      "",
+    ),
   ]
   write_project(directory, "erlang", cases)
   case observation(directory, "erlang") {
@@ -1676,7 +1682,7 @@ fn result_clause_cases(graded: String, directory: String) -> Outcome {
         compare(graded, directory, "erlang", cases, [#("erlang", seen)])
       let spec = read(directory <> "/app.graded")
       let producers =
-        list.map([1, 2, 3], fn(n) {
+        list.map([1, 2, 3, 4], fn(n) {
           let suffix = int.to_string(n)
           #("app.make_" <> suffix, "L" <> suffix)
         })

@@ -505,26 +505,25 @@ pub fn on_target(reading: ModuleReading, target: String) -> ModuleReading {
 }
 
 // The scheme every target that compiles the definition spanning `#(start,
-// end)` inferred for it, one entry per target, beside the reading that
-// inferred it: `None` for a target that compiles it and declined it. A target
-// that left the definition out has no entry. A reading of one target is the
-// merged reading.
+// end)` inferred for it, one entry per target beside the target's name:
+// `None` for a target that compiles it and declined it. A target that left the
+// definition out has no entry. A reading of one target is the merged reading.
 pub fn read_schemes_at(
   reading: ModuleReading,
   start: Int,
   end: Int,
-) -> List(Option(ReadScheme)) {
+) -> List(#(String, Option(ReadScheme))) {
   case reading.by_target {
-    [] -> [read_scheme_at(reading, start, end)]
+    [] -> [#(reading.runs.primary, read_scheme_at(reading, start, end))]
     readings ->
       list.filter_map(readings, fn(target) {
         let identity = types.Reading(reading.runs.module, target.target)
         case dict.get(target.schemes, #(start, end)) {
-          Ok(scheme) -> Ok(Some(ReadScheme(identity, scheme)))
+          Ok(scheme) -> Ok(#(target.target, Some(ReadScheme(identity, scheme))))
           Error(Nil) ->
             case inside_a_hole(#(start, end), target.dropped) {
               True -> Error(Nil)
-              False -> Ok(None)
+              False -> Ok(#(target.target, None))
             }
         }
       })

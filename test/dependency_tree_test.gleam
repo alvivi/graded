@@ -1723,3 +1723,99 @@ pub fn one_function_gains_a_resolution_and_a_callback_charge_test() {
   )
   |> should.equal("effects a.fa : [Stdout, Unknown]")
 }
+
+// A native producer handing back what a newly loaded package's producer
+// returns, and a consumer applying it: the producer's clause and the
+// application, read fresh and again over the spec `infer` regenerates. Where
+// the run reads the producer's tail unresolved with and without the package,
+// it has no clause and the application reads `[Unknown]`; where the package's
+// reading resolves, that reading is kept.
+pub fn a_producers_clause_over_a_newly_loaded_producer_test() {
+  let lines = fn(justin_source) {
+    let root =
+      tree_with_sources(justin_tree, [
+        #("app", [
+          #("app.graded", "assume app.say : [Stdout]\n"),
+          #(
+            "src/app.gleam",
+            "import justin\n\n"
+              <> say_external
+              <> "\npub fn get() -> fn() -> Nil {\n  justin.make(say)\n}\n\npub fn go() -> Nil {\n  get()()\n}\n",
+          ),
+        ]),
+        #("justin", [#("src/justin.gleam", justin_source)]),
+      ])
+    let read = fn() {
+      #(effect_line(root, "app.get"), effect_line(root, "app.go"))
+    }
+    let fresh = read()
+    let assert Ok(Nil) = graded.run_infer(root)
+    let regenerated = read()
+    support.cleanup(root <> "/..")
+    #(fresh, regenerated)
+  }
+  let unresolved =
+    "@external(erlang, \"j\", \"make\")\n@external(javascript, \"j\", \"make\")\npub fn make(f: fn() -> Nil) -> fn() -> Nil\n"
+  // An undeclared external runs what it is handed, so `get` pays `say`.
+  let both = #(
+    "effects app.get : [Stdout]",
+    "effects app.go : [Stdout, Unknown]",
+  )
+  lines(unresolved) |> should.equal(#(both, both))
+  let resolved =
+    "pub fn make(f: fn() -> Nil) -> fn() -> Nil {\n  fn() { f() }\n}\n"
+  let both = #(
+    "effects app.get : [] where returns : [Stdout]",
+    "effects app.go : [Stdout]",
+  )
+  lines(resolved) |> should.equal(#(both, both))
+}
+
+// justin's `make` binds the line's `x` to its first parameter, which the call
+// passes as `first:`; the call's `x:` label goes to `y`. A reading without
+// justin's signature binds `x` to the argument labelled `x:`, another
+// parameter, so it is no evidence. Fresh and over the spec `infer` regenerates,
+// `make` has no clause, `go` reads `[Unknown]`, and both checks fail, whether
+// `hide` hands back the printing `say` or a function printing elsewhere.
+pub fn a_baseline_binding_another_parameter_answers_nothing_test() {
+  let justin =
+    "pub fn make(first x: fn() -> Nil, x y: fn() -> Nil) -> fn() -> Nil {\n  let _ = y\n  x\n}\n"
+  let app =
+    "import justin\n\n"
+    <> say_external
+    <> "\n@external(erlang, \"app_ffi\", \"hide\")\n@external(javascript, \"app_ffi\", \"hide\")\npub fn hide() -> fn() -> Nil\n\npub fn make() -> fn() -> Nil {\n  justin.make(first: hide(), x: say)\n}\n\npub fn go() -> Nil {\n  make()()\n}\n"
+  let spec =
+    "assume justin.make(x: [e], y: []) : [] where returns : [e]\nassume app.say : [Stdout]\nassume app.hide : []\ncheck app.make : [] where returns : [Stdout]\ncheck app.go : [Stdout]\n"
+  let expected = #("effects app.make : []", "effects app.go : [Unknown]", 2)
+  [
+    "hide() -> fun m:say/0.\n",
+    "hide() -> fun() -> io:format(standard_error, \"stderr~n\", []), nil end.\n",
+  ]
+  |> list.each(fn(hide) {
+    let root =
+      tree_with_sources(justin_tree, [
+        #("app", [
+          #("app.graded", spec),
+          #("src/app.gleam", app),
+          #(
+            "src/app_ffi.erl",
+            "-module(app_ffi).\n-export([hide/0]).\n" <> hide,
+          ),
+        ]),
+        #("justin", [#("src/justin.gleam", justin)]),
+      ])
+    let read = fn() {
+      let assert Ok(reports) = graded.run(root)
+      #(
+        effect_line(root, "app.make"),
+        effect_line(root, "app.go"),
+        list.length(list.flat_map(reports, fn(report) { report.violations })),
+      )
+    }
+    let fresh = read()
+    let assert Ok(Nil) = graded.run_infer(root)
+    let regenerated = read()
+    support.cleanup(root <> "/..")
+    #(fresh, regenerated) |> should.equal(#(expected, expected))
+  })
+}
