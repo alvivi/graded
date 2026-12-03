@@ -77,6 +77,9 @@ pub type TargetTypes {
     expressions: Dict(#(Int, Int), Type),
     schemes: Dict(#(Int, Int), girard.Scheme),
     dropped: Holes,
+    // The run's own resolutions and skips, which the merge keeps only where
+    // they fill the primary's holes.
+    evidence: ModuleEvidence,
   )
 }
 
@@ -481,6 +484,51 @@ pub fn read_type_at(
 ) -> Option(ReadType) {
   type_at(reading.expressions, start, end)
   |> option.map(ReadType(run_at(reading.runs, #(start, end)), _))
+}
+
+// The reading of one target alone, where the module was read on several one
+// at a time: that run's expressions, schemes, resolutions and skips. The
+// reading itself where it holds no reading of `target`.
+pub fn on_target(reading: ModuleReading, target: String) -> ModuleReading {
+  case list.find(reading.by_target, fn(one) { one.target == target }) {
+    Error(Nil) -> reading
+    Ok(one) ->
+      ModuleReading(
+        ..reading,
+        expressions: one.expressions,
+        evidence: one.evidence,
+        by_target: [],
+        schemes: one.schemes,
+        runs: Runs(reading.runs.module, target, []),
+      )
+  }
+}
+
+// The scheme every target that compiles the definition spanning `#(start,
+// end)` inferred for it, one entry per target, beside the reading that
+// inferred it: `None` for a target that compiles it and declined it. A target
+// that left the definition out has no entry. A reading of one target is the
+// merged reading.
+pub fn read_schemes_at(
+  reading: ModuleReading,
+  start: Int,
+  end: Int,
+) -> List(Option(ReadScheme)) {
+  case reading.by_target {
+    [] -> [read_scheme_at(reading, start, end)]
+    readings ->
+      list.filter_map(readings, fn(target) {
+        let identity = types.Reading(reading.runs.module, target.target)
+        case dict.get(target.schemes, #(start, end)) {
+          Ok(scheme) -> Ok(Some(ReadScheme(identity, scheme)))
+          Error(Nil) ->
+            case inside_a_hole(#(start, end), target.dropped) {
+              True -> Error(Nil)
+              False -> Ok(None)
+            }
+        }
+      })
+  }
 }
 
 // The merged reading's scheme for the definition spanning `#(start, end)`,

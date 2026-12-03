@@ -997,3 +997,22 @@ pub fn each_targets_reading_keeps_its_own_identity_test() {
   })
   |> should.equal([True, True])
 }
+
+pub fn each_target_keeps_its_own_scheme_and_evidence_test() {
+  let #(module, reading) = gated_reading(["erlang", "javascript"])
+  let #(start, end) = span_of(module, "apply")
+  typeinfo.read_schemes_at(reading, start, end)
+  |> list.map(option.map(_, fn(read) { read.reading.target }))
+  |> should.equal([Some("erlang"), Some("javascript")])
+  // A definition the primary run dropped has no entry on that run's reading,
+  // and the secondary run's reading keeps its own scheme and resolutions.
+  let #(start, end) = span_of(module, "only_js")
+  typeinfo.read_schemes_at(reading, start, end)
+  |> list.map(option.map(_, fn(read) { read.reading.target }))
+  |> should.equal([Some("javascript")])
+  let javascript = typeinfo.on_target(reading, "javascript")
+  javascript.by_target |> should.equal([])
+  javascript.runs.primary |> should.equal("javascript")
+  dict.is_empty(javascript.evidence.resolutions) |> should.be_false
+  typeinfo.on_target(reading, "elsewhere") |> should.equal(reading)
+}

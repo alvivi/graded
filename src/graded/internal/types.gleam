@@ -522,6 +522,9 @@ pub type UnknownReason {
   // substitution then bound to `[Unknown]` — an argument this call site passed
   // that nothing resolves.
   UntraceableArgument
+  // A call into a function whose summary did not settle within the rounds or
+  // the work it is allowed, and so reads `[Unknown]`.
+  WidenedSummary
 }
 
 // Where a resolved effect came from: which source wrote the winning

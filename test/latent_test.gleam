@@ -920,7 +920,7 @@ fn ref(name: String) -> latent.Form {
 }
 
 fn param(var: String, name: String, positions: List(Int)) -> latent.Parameter {
-  latent.Parameter(var:, name:, positions:)
+  latent.Parameter(var:, name:, position: 0, positions:, unbound: TVar(name))
 }
 
 // `fn(cb) { cb(); io.println(..) }`, returning what calling `cb` returns.

@@ -32,6 +32,7 @@ import graded
 import graded/internal/annotation
 import graded/internal/checker
 import graded/internal/config
+import graded/internal/effect_term
 import graded/internal/effects
 import graded/internal/package_tree
 import graded/internal/signatures
@@ -81,7 +82,10 @@ pub fn root_lines(argument: String) -> List(String) {
   let body = case graded.census_root(directory) {
     Ok(report) -> [
       "root " <> label <> " load ok",
-      ..report_lines(label, directory, report)
+      ..list.append(
+        report_lines(label, directory, report),
+        command_lines(label, directory),
+      )
     ]
     Error(error) -> [
       "root "
@@ -142,7 +146,131 @@ fn report_lines(
         False -> " fail"
       }
     })
-  list.flatten([answers, unknowns, violations, verdicts])
+  let canonical =
+    list.map(report.answers, fn(ann) {
+      "canon " <> label <> " joined " <> canonical_answer(ann)
+    })
+  let runs =
+    list.flat_map(report.runs, fn(run) {
+      let #(target, answers) = run
+      list.map(answers, fn(ann) {
+        "canon " <> label <> " " <> target <> " " <> canonical_answer(ann)
+      })
+    })
+  list.flatten([answers, unknowns, violations, verdicts, canonical, runs])
+}
+
+// What `check` and `why` answer through their own contexts: each `check` line
+// by its place in the spec and each `why` block's total and contributors, on
+// every target, with every term alpha-canonical.
+fn command_lines(label: String, directory: String) -> List(String) {
+  case graded.census_commands(directory) {
+    Error(error) -> [
+      "command "
+      <> label
+      <> " load error "
+      <> normalize(string.inspect(error), directory),
+    ]
+    Ok(commands) -> {
+      let checks =
+        list.flat_map(commands.checks, fn(entry) {
+          let #(place, check, verdicts) = entry
+          list.map(verdicts, fn(verdict) {
+            "check "
+            <> label
+            <> " command #"
+            <> int.to_string(place)
+            <> " "
+            <> check.function
+            <> " "
+            <> target_tag(verdict.0)
+            <> " "
+            <> case verdict.1 {
+              graded.CensusPassed -> "passed"
+              graded.CensusFailed -> "failed"
+              graded.CensusInapplicable -> "inapplicable"
+            }
+          })
+        })
+      let explanations =
+        list.flat_map(commands.explanations, fn(entry) {
+          let #(function, _lines, explained) = entry
+          list.flat_map(explained, fn(on_target) {
+            let #(target, result) = on_target
+            let prefix =
+              "why "
+              <> label
+              <> " command "
+              <> function
+              <> " "
+              <> target_tag(target)
+            list.index_map(result.blocks, fn(block, index) {
+              let block_prefix = prefix <> " block " <> int.to_string(index)
+              [
+                block_prefix
+                  <> " total "
+                  <> canonical_term(block.total)
+                  <> " bounds "
+                  <> string.join(
+                  list.map(block.bounds, fn(bound) {
+                    bound.name <> ":" <> canonical_term(bound.effects)
+                  }),
+                  ",",
+                ),
+                ..list.map(block.explanations, fn(explanation) {
+                  block_prefix
+                  <> " contributor "
+                  <> shape(checker.call_kind(explanation.call))
+                  <> " "
+                  <> types.dotted_name(explanation.call)
+                  <> " "
+                  <> int.to_string(explanation.span.start)
+                  <> "-"
+                  <> int.to_string(explanation.span.end)
+                  <> " "
+                  <> single_line(string.inspect(explanation.actual))
+                  <> " "
+                  <> origin(explanation.origin)
+                  <> " "
+                  <> single_line(string.inspect(explanation.fallback))
+                  <> " "
+                  <> reason(explanation.reason)
+                })
+              ]
+            })
+            |> list.flatten
+          })
+        })
+      list.append(checks, explanations)
+    }
+  }
+}
+
+fn target_tag(target: option.Option(String)) -> String {
+  option.unwrap(target, "joined")
+}
+
+fn canonical_term(term: types.EffectTerm) -> String {
+  single_line(string.inspect(effect_term.alpha_canonical(term)))
+}
+
+// An inferred line with its terms alpha-canonical.
+fn canonical_answer(ann: types.EffectAnnotation) -> String {
+  ann.function
+  <> " "
+  <> string.join(
+    list.map(ann.params, fn(bound) {
+      bound.name <> ":" <> canonical_term(bound.effects)
+    }),
+    ",",
+  )
+  <> " : "
+  <> canonical_term(ann.effects)
+  <> " returns "
+  <> case ann.returns {
+    Some(term) -> canonical_term(term)
+    None -> "none"
+  }
 }
 
 // An inferred line without its leading keyword: path, bounds, term and the
@@ -214,6 +342,7 @@ pub fn reason(reason: option.Option(types.UnknownReason)) -> String {
     Some(types.UnresolvedFieldValue) -> "unresolved-field-value"
     Some(types.UntraceableProducer) -> "untraceable-producer"
     Some(types.UntraceableArgument) -> "untraceable-argument"
+    Some(types.WidenedSummary) -> "widened-summary"
   }
 }
 

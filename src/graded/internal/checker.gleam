@@ -17,6 +17,7 @@ import graded/internal/contract
 import graded/internal/effect_term
 import graded/internal/effects.{type KnowledgeBase}
 import graded/internal/extract.{type ImportContext}
+import graded/internal/flow
 import graded/internal/latent
 import graded/internal/signatures.{type SignatureRegistry}
 import graded/internal/topo
@@ -53,8 +54,8 @@ import graded/internal/types.{
   UnmatchedReturnsClauseWarning, UnprovedCheck, UnprovedForeignFallback,
   UnresolvedFieldValue, UnresolvedReturnTail, UnsupportedCheckComponent,
   UnsupportedFieldCheckWarning, UntraceableArgument, UntraceableProducer,
-  UntraceableReceiver, UntracedFieldValue, Violation, WiredConstructor,
-  WiredFunction, WiredLocal, WiredValue,
+  UntraceableReceiver, UntracedFieldValue, Violation, WidenedSummary,
+  WiredConstructor, WiredFunction, WiredLocal, WiredValue,
 }
 
 // Entry points
@@ -3462,6 +3463,8 @@ fn reason_clause(kind: CallKind, reason: UnknownReason) -> String {
         UnbuiltExternal ->
           ", an external declared only for a target this build does not compile,"
         UntraceableArgument -> untraceable_argument_clause
+        WidenedSummary ->
+          ", whose summary did not settle within the rounds or the work it is allowed,"
         FieldNotAnnotated(..)
         | ReceiverTypeUnresolved
         | AmbiguousShadowedReceiver(..)
@@ -3496,7 +3499,7 @@ fn reason_clause(kind: CallKind, reason: UnknownReason) -> String {
         // compiles, so the field call says what a direct call to that name says.
         UnbuiltExternal ->
           ", wired to an external declared only for a target this build does not compile,"
-        NoKnownEffects | UntraceableProducer -> ""
+        NoKnownEffects | UntraceableProducer | WidenedSummary -> ""
       }
     // An undeclared external is the one reason worth stating: nothing said what
     // the foreign code does, which is why the effects stayed unresolved.
@@ -3511,7 +3514,8 @@ fn reason_clause(kind: CallKind, reason: UnknownReason) -> String {
         | UntraceableReceiver
         | UnresolvedFieldValue
         | UntraceableProducer
-        | UntraceableArgument -> ""
+        | UntraceableArgument
+        | WidenedSummary -> ""
       }
     ReturnedOperatorCall(..) ->
       case reason {
@@ -3528,7 +3532,8 @@ fn reason_clause(kind: CallKind, reason: UnknownReason) -> String {
         | AmbiguousShadowedReceiver(..)
         | UntraceableReceiver
         | UnresolvedFieldValue
-        | UntraceableArgument -> ""
+        | UntraceableArgument
+        | WidenedSummary -> ""
       }
     // A computed receiver keeps its wording throughout — "on a computed value"
     // already states the untraceability every field reason would repeat. A
@@ -4518,6 +4523,10 @@ type Memo {
     collapsed_vars: dict.Dict(String, List(String)),
     // `member_view` of each member of a component whose union `sccs` holds.
     member_views: dict.Dict(String, List(CollectedCall)),
+    // Every function's and closure's summary read on this memo's targets.
+    summaries: flow.Table(CollectedCall),
+    // The lookup view this memo's walks read.
+    view: flow.View,
   )
 }
 
@@ -4538,6 +4547,8 @@ fn new_memo() -> Memo {
     recursion_vars: dict.new(),
     collapsed_vars: dict.new(),
     member_views: dict.new(),
+    summaries: flow.new_table(),
+    view: flow.Active,
   )
 }
 
@@ -4583,7 +4594,7 @@ fn module_memo(
           context:,
           cache:,
           modules:,
-          memo: empty,
+          memo: Memo(..empty, view: flow.Baseline),
         )),
       )
     }
@@ -4604,6 +4615,7 @@ fn memo_on(memo: Memo, targets: Option(Set(String))) -> Memo {
     shapes: memo.shapes,
     recursion_vars: memo.recursion_vars,
     collapsed_vars: memo.collapsed_vars,
+    view: memo.view,
     baseline: option.map(memo.baseline, fn(view) {
       BaselineView(..view, memo: memo_on(view.memo, targets))
     }),
@@ -10639,6 +10651,792 @@ fn abstract_over_slots(
       #(set.insert(avoid, binder), binder)
     })
   wrap_binders(binders, body)
+}
+
+// Function values
+//
+// What calling a function value costs and what it returns, read through the
+// summary table the memo holds: a module function's summary is walked once per
+// target and lookup view, a closure's once per place and enclosing parameters,
+// and every reader reads it from there.
+
+// What a walk of function values reads: the module, and the parameters and
+// operator shapes in scope where the value is written.
+type ValueScope {
+  ValueScope(
+    function_map: dict.Dict(String, Definition(Function)),
+    context: ImportContext,
+    knowledge_base: KnowledgeBase,
+    registry: SignatureRegistry,
+    reading: typeinfo.ModuleReading,
+    cache: LocalCache,
+    bounds: List(ParamBound),
+    lexicon: Lexicon,
+    operators: OperatorShapes,
+    visited: Set(String),
+  )
+}
+
+fn summaries_access() -> flow.Access(CollectedCall, Memo) {
+  flow.Access(
+    get: fn(memo: Memo) { memo.summaries },
+    put: fn(memo: Memo, table) { Memo(..memo, summaries: table) },
+  )
+}
+
+fn summary_key(subject: flow.Subject, memo: Memo) -> flow.Key {
+  let target = case memo.targets {
+    Some(targets) -> set.to_list(targets) |> list.sort(string.compare)
+    None -> []
+  }
+  flow.Key(subject:, target: string.join(target, ","), view: memo.view)
+}
+
+// The summary of the module's own function `name`, where its body answers for
+// its callers: `None` for a name a declaration answers for, and for a name the
+// module does not define.
+fn function_summary(
+  scope: ValueScope,
+  name: String,
+  memo: Memo,
+) -> #(Option(flow.Read(CollectedCall)), Memo) {
+  case
+    local_definition(
+      scope.function_map,
+      name,
+      walk_targets(scope.context, scope.knowledge_base),
+    )
+  {
+    NativeDefinition(definition) -> {
+      let #(declares, memo) =
+        declares_for_callers(
+          definition,
+          scope.context,
+          scope.function_map,
+          scope.knowledge_base,
+          scope.registry,
+          scope.reading,
+          scope.cache,
+          memo,
+        )
+      use <- bool.guard(when: declares, return: #(None, memo))
+      let params = summary_parameters(definition.definition, scope.cache)
+      let solver =
+        flow.Solver(
+          compute: function_entry(scope, definition, params, _),
+          pending: flow.Entry(
+            [],
+            latent.Summary(params, effect_term.pure(), latent.Pending),
+          ),
+          widened: fn(_) {
+            flow.Entry(
+              [
+                CollectedCall(
+                  call: types.ResolvedCall(
+                    name: QualifiedName(module: "", function: name),
+                    span: definition.definition.location,
+                  ),
+                  resolution: Resolution(
+                    term: effect_term.unknown(),
+                    reason: Some(WidenedSummary),
+                    origin: None,
+                    fallback: types.NoFallback,
+                  ),
+                ),
+              ],
+              latent.Summary(
+                params,
+                effect_term.unknown(),
+                latent.Unknown(None),
+              ),
+            )
+          },
+          keeps_members: first_order_component(name, scope.cache),
+          settled_answers: True,
+        )
+      let #(read, memo) =
+        flow.summary(
+          summary_key(flow.Named(name), memo),
+          memo,
+          summaries_access(),
+          solver,
+        )
+      #(Some(read), memo)
+    }
+    ForeignDefinition | NoLocalDefinition -> #(None, memo)
+  }
+}
+
+// Whether every function of `name`'s component takes no named callback, so a
+// call into any of them reaches the same calls whatever it passes.
+fn first_order_component(name: String, cache: LocalCache) -> Bool {
+  let members = case dict.get(cache.scc_id, name) {
+    Ok(scc) -> dict.get(cache.members, scc) |> result.unwrap([name])
+    Error(Nil) -> [name]
+  }
+  list.all(members, fn(member) {
+    dict.get(cache.callback_slots, member)
+    |> result.map(signatures.slot_names)
+    == Ok([])
+  })
+}
+
+// A function's callback parameters as a summary states them.
+fn summary_parameters(
+  function: Function,
+  cache: LocalCache,
+) -> List(latent.Parameter) {
+  let shapes = signatures.operator_param_shapes(function, cache.fn_alias_types)
+  cached_callback_slots(function, cache)
+  |> list.filter_map(fn(slot) {
+    case slot {
+      signatures.NamedSlot(position:, name:) ->
+        Ok(latent.Parameter(
+          var: sentinel_of(name),
+          name:,
+          position:,
+          positions: dict.get(shapes, name)
+            |> result.map(list.map(_, fn(shape) { shape.0 }))
+            |> result.unwrap([]),
+          unbound: TVar(name),
+        ))
+      signatures.NamelessSlot(..) -> Error(Nil)
+    }
+  })
+}
+
+// One function's summary: its body walked with its callback parameters
+// symbolic, and what its tail expression hands back.
+fn function_entry(
+  scope: ValueScope,
+  definition: Definition(Function),
+  params: List(latent.Parameter),
+  memo: Memo,
+) -> #(flow.Entry(CollectedCall), Memo) {
+  let function = definition.definition
+  let bounds =
+    list.map(params, fn(param) { ParamBound(param.name, TVar(param.var)) })
+  let visited = set.insert(scope.visited, function.name)
+  let #(calls, memo) =
+    collect_effects(
+      without_returned_closure(function),
+      scope.function_map,
+      scope.context,
+      scope.knowledge_base,
+      visited,
+      bounds,
+      scope.registry,
+      scope.reading,
+      FunctionFrame,
+      scope.cache,
+      memo,
+    )
+  let inner =
+    ValueScope(
+      ..scope,
+      bounds:,
+      lexicon: frame_lexicon(function, FunctionFrame),
+      operators: signatures.operator_param_shapes(
+        function,
+        scope.cache.fn_alias_types,
+      ),
+      visited:,
+    )
+  let #(result, memo) = case
+    extract.return_value(
+      function,
+      body_imports(scope.context, scope.knowledge_base),
+    )
+  {
+    Ok(value) -> value_form(inner, value, memo)
+    Error(Nil) -> #(latent.Unknown(None), memo)
+  }
+  #(
+    flow.Entry(
+      list.unique(calls),
+      latent.Summary(params, union_of(calls), result),
+    ),
+    memo,
+  )
+}
+
+// The value an argument expression holds, read in `scope`.
+fn value_form(
+  scope: ValueScope,
+  value: types.ArgumentValue,
+  memo: Memo,
+) -> #(latent.Form, Memo) {
+  flow.value_of(value, value_walker(scope, memo), memo)
+}
+
+fn value_walker(scope: ValueScope, memo: Memo) -> flow.Walker(Memo) {
+  flow.Walker(
+    target: summary_key(flow.Named(""), memo).target,
+    local: fn(name) {
+      case dict.has_key(scope.function_map, name) {
+        True ->
+          Some(QualifiedName(module: scope.context.module_path, function: name))
+        False -> None
+      }
+    },
+    parameter: fn(name, reference) {
+      case reference_bound(scope.bounds, scope.lexicon, name, reference) {
+        Ok(ParamBound(effects: TVar(variable), ..)) -> Some(variable)
+        Ok(bound) -> Some(bound.name)
+        Error(Nil) -> None
+      }
+    },
+    closure: fn(params, captures, body, memo) {
+      closure_form(scope, params, captures, body, memo)
+    },
+    capture: fn(value, memo) { capture_form(scope, value, memo) },
+    call: fn(callee, args, memo) { call_form(scope, callee, args, memo) },
+    constructor: fn(memo) {
+      #(
+        latent.Closure(
+          -1,
+          latent.Summary([], effect_term.pure(), latent.Unknown(None)),
+        ),
+        memo,
+      )
+    },
+  )
+}
+
+// A closure's value: its summary, read once per place and the enclosing
+// parameters it may call.
+fn closure_form(
+  scope: ValueScope,
+  params: List(String),
+  captures: List(types.Captured),
+  body: List(Statement),
+  memo: Memo,
+) -> #(latent.Form, Memo) {
+  let site = extract.closure_site(body)
+  let ambient = list.fold(params, scope.operators, dict.delete)
+  let ambient_bounds =
+    dict.keys(ambient)
+    |> list.sort(string.compare)
+    |> list.map(fn(name) {
+      list.find(scope.bounds, fn(bound) { bound.name == name })
+      |> result.unwrap(self_referential_bound(name))
+    })
+  let ambient_binders = dict.take(scope.lexicon.binders, dict.keys(ambient))
+  let environment =
+    list.map(ambient_bounds, fn(bound) {
+      #(
+        bound.name,
+        dict.get(ambient_binders, bound.name) |> result.unwrap(-1),
+        bound.effects,
+      )
+    })
+  let parameters =
+    list.index_map(params, fn(name, position) {
+      latent.Parameter(
+        var: callback_binder_sentinel(site, name),
+        name:,
+        position:,
+        positions: [],
+        unbound: TVar(name),
+      )
+    })
+  let solver =
+    flow.Solver(
+      compute: fn(memo) {
+        let bounds =
+          list.append(
+            list.map(parameters, fn(param) {
+              ParamBound(param.name, TVar(param.var))
+            }),
+            ambient_bounds,
+          )
+        let frame =
+          ClosureFrame(params:, site:, captures:, ambient:, ambient_binders:)
+        let #(calls, memo) =
+          collect_effects(
+            Function(
+              location: Span(0, 0),
+              name: "<closure>",
+              publicity: Private,
+              parameters: [],
+              return: None,
+              body:,
+            ),
+            scope.function_map,
+            scope.context,
+            scope.knowledge_base,
+            scope.visited,
+            bounds,
+            scope.registry,
+            scope.reading,
+            frame,
+            scope.cache,
+            memo,
+          )
+        let cost = union_of(calls)
+        let cost =
+          ground_vars(
+            cost,
+            set.intersection(effect_term.free_vars(cost), set.from_list(params)),
+          )
+        let inner =
+          ValueScope(
+            ..scope,
+            bounds:,
+            lexicon: frame_lexicon(
+              Function(Span(0, 0), "<closure>", Private, [], None, body),
+              frame,
+            ),
+            operators: ambient,
+          )
+        let #(result, memo) = case
+          extract.closure_tail(
+            params,
+            captures,
+            body,
+            body_imports(scope.context, scope.knowledge_base),
+          )
+        {
+          Some(tail) -> value_form(inner, tail.value, memo)
+          None -> #(latent.Unknown(None), memo)
+        }
+        #(flow.Entry([], latent.Summary(parameters, cost, result)), memo)
+      },
+      pending: flow.Entry(
+        [],
+        latent.Summary(parameters, effect_term.pure(), latent.Pending),
+      ),
+      widened: fn(_) {
+        flow.Entry(
+          [],
+          latent.Summary(
+            parameters,
+            effect_term.unknown(),
+            latent.Unknown(None),
+          ),
+        )
+      },
+      keeps_members: True,
+      settled_answers: True,
+    )
+  let #(read, memo) =
+    flow.summary(
+      summary_key(flow.Written(site, environment), memo),
+      memo,
+      summaries_access(),
+      solver,
+    )
+  #(latent.Closure(site, read.entry.summary), memo)
+}
+
+// A capture's value: the closure of one parameter that evaluates the arguments
+// it fixes and calls its target with them, at each application.
+fn capture_form(
+  scope: ValueScope,
+  value: types.ArgumentValue,
+  memo: Memo,
+) -> #(latent.Form, Memo) {
+  let hole = latent.capture_hole
+  let #(operator, memo) =
+    capture_operator(
+      value,
+      [0],
+      scope.context,
+      scope.function_map,
+      scope.knowledge_base,
+      scope.visited,
+      scope.registry,
+      scope.reading,
+      scope.operators,
+      scope.lexicon.binders,
+      set.new(),
+      scope.cache,
+      build_lift_operator_arg(
+        scope.context,
+        scope.function_map,
+        scope.knowledge_base,
+        scope.visited,
+        scope.registry,
+        scope.reading,
+        scope.operators,
+        scope.lexicon.binders,
+        set.new(),
+        scope.cache,
+      ),
+      memo,
+    )
+  let site = case value {
+    types.Capture(span:, ..) -> span.start
+    _ -> -1
+  }
+  let cost = case operator {
+    Ok(types.TAbs(binder, body)) ->
+      effect_term.subst(body, dict.from_list([#(binder, TVar(hole))]))
+    Ok(other) -> other
+    Error(Nil) -> effect_term.unknown()
+  }
+  #(
+    latent.Closure(
+      site,
+      latent.Summary(
+        [
+          latent.Parameter(
+            var: hole,
+            name: hole,
+            position: 0,
+            positions: [],
+            unbound: effect_term.pure(),
+          ),
+        ],
+        cost,
+        latent.Unknown(None),
+      ),
+    ),
+    memo,
+  )
+}
+
+// What a call to `callee` hands back: a module function's summary result with
+// its callback parameters bound to the call's arguments; a producer a line
+// answers for, its returned operator.
+fn call_form(
+  scope: ValueScope,
+  callee: QualifiedName,
+  args: List(types.CallArgument),
+  memo: Memo,
+) -> #(latent.Form, Memo) {
+  let local = case
+    callee.module == "" || callee.module == scope.context.module_path,
+    dict.get(scope.function_map, callee.function)
+  {
+    True, Ok(definition) -> {
+      let #(read, memo) = function_summary(scope, callee.function, memo)
+      #(option.map(read, fn(read) { #(read, definition) }), memo)
+    }
+    _, _ -> #(None, memo)
+  }
+  case local {
+    #(Some(#(read, definition)), memo) -> {
+      let signature =
+        signatures.from_single_function(
+          "",
+          definition,
+          scope.cache.fn_alias_types,
+        )
+        |> signatures.lookup(QualifiedName("", callee.function))
+      let #(bindings, memo) =
+        list.fold(
+          read.entry.summary.params,
+          #(latent.empty_bindings(), memo),
+          fn(acc, param) {
+            let #(bindings, memo) = acc
+            let #(form, memo) = case
+              match_argument(signature, param.name, args).1
+            {
+              Some(arg) -> value_form(scope, arg.value, memo)
+              None -> #(latent.Unknown(None), memo)
+            }
+            let #(term, memo) =
+              latent.print(form, param.positions, value_host(scope), memo)
+            #(
+              latent.Bindings(
+                forms: dict.insert(bindings.forms, param.var, form),
+                terms: dict.insert(bindings.terms, param.var, term),
+              ),
+              memo,
+            )
+          },
+        )
+      #(latent.substitute(read.entry.summary.result, bindings), memo)
+    }
+    #(None, memo) -> {
+      let #(resolved, memo) =
+        resolve_returned_operator(
+          callee,
+          args,
+          scope.context,
+          scope.function_map,
+          scope.knowledge_base,
+          scope.visited,
+          scope.registry,
+          scope.reading,
+          scope.bounds,
+          scope.lexicon,
+          scope.cache,
+          memo,
+        )
+      case resolved {
+        Ok(#(operator, origin)) -> #(
+          latent.Views(Some(operator_form(operator)), None, origin),
+          memo,
+        )
+        Error(Nil) -> #(latent.Unknown(Some(UntraceableProducer)), memo)
+      }
+    }
+  }
+}
+
+// A returned operator a line states, as the callable it describes: one
+// application costs its body, and what that returns is not described.
+fn operator_form(operator: EffectTerm) -> latent.Form {
+  let #(binders, body) = peel_abstractions(operator, [])
+  latent.Closure(
+    -1,
+    latent.Summary(
+      list.index_map(binders, fn(binder, position) {
+        latent.Parameter(
+          var: binder,
+          name: binder,
+          position:,
+          positions: [],
+          unbound: TVar(binder),
+        )
+      }),
+      body,
+      latent.Unknown(None),
+    ),
+  )
+}
+
+// What the language reads from the module: named functions by their summary or
+// their line, and the parameters in scope by their bounds.
+fn value_host(scope: ValueScope) -> latent.Host(Memo) {
+  latent.Host(
+    apply_ref: fn(name, _target, args, memo) {
+      let #(operator, memo) =
+        print_ref(scope, name, positions_up_to(list.length(args)), memo)
+      let #(cost, memo) =
+        list.fold(args, #(operator, memo), fn(acc, arg) {
+          let #(term, memo) = acc
+          let #(printed, memo) = latent.print(arg, [], value_host(scope), memo)
+          #(types.TApp(term, printed), memo)
+        })
+      #(effect_term.normalize(cost), latent.Unknown(None), memo)
+    },
+    deep_ref: fn(name, _target, memo) {
+      let #(operator, memo) = print_ref(scope, name, [], memo)
+      #(effect_term.close(discharge_operator(operator)), memo)
+    },
+    print_ref: fn(name, _target, positions, memo) {
+      print_ref(scope, name, positions, memo)
+    },
+    apply_var: fn(name, args, memo) {
+      case dict.get(scope.operators, name) {
+        Error(Nil) -> #(var_term(scope, name), memo)
+        Ok(shape) ->
+          list.fold(shape, #(var_term(scope, name), memo), fn(acc, entry) {
+            let #(term, memo) = acc
+            let #(position, nested) = entry
+            let #(printed, memo) = case list.drop(args, position) {
+              [arg, ..] -> latent.print(arg, nested, value_host(scope), memo)
+              [] -> #(effect_term.unknown(), memo)
+            }
+            #(types.TApp(term, printed), memo)
+          })
+      }
+    },
+    var_term: var_term(scope, _),
+    deep_var: fn(name) {
+      effect_term.normalize(
+        TUnion([var_term(scope, name), effect_term.unknown()]),
+      )
+    },
+  )
+}
+
+fn var_term(scope: ValueScope, name: String) -> EffectTerm {
+  case list.find(scope.bounds, fn(bound) { bound.name == name }) {
+    Ok(bound) -> bound.effects
+    Error(Nil) -> TVar(name)
+  }
+}
+
+// A named function as an operator over its callback slots, the ones the use
+// site supplies: a module function by its summary's cost, a name a line
+// answers for by its declared term.
+fn print_ref(
+  scope: ValueScope,
+  name: QualifiedName,
+  positions: List(Int),
+  memo: Memo,
+) -> #(EffectTerm, Memo) {
+  let local = case name.module == scope.context.module_path {
+    True -> function_summary(scope, name.function, memo)
+    False -> #(None, memo)
+  }
+  case local, dict.get(scope.function_map, name.function) {
+    #(Some(read), memo), Ok(definition) -> {
+      let renamed =
+        list.map(read.entry.summary.params, fn(param) {
+          #(param.var, TVar(param.name))
+        })
+        |> dict.from_list
+      #(
+        abstract_over_slots(
+          signatures.supplied_slots(
+            cached_callback_slots(definition.definition, scope.cache),
+            positions,
+          ),
+          effect_term.normalize(effect_term.subst(
+            read.entry.summary.cost,
+            renamed,
+          )),
+        ),
+        memo,
+      )
+    }
+    #(_, memo), Ok(definition) if name.module == scope.context.module_path -> #(
+      signatures.function_callback_slots(
+        definition.definition,
+        scope.cache.fn_alias_types,
+        value_channel_bound_names(scope.knowledge_base, name),
+      )
+        |> signatures.supplied_slots(positions)
+        |> abstract_over_slots(effects.declared_effects(
+          scope.knowledge_base,
+          name,
+        )),
+      memo,
+    )
+    #(_, memo), _ -> #(
+      signatures.callback_slots(
+        scope.registry,
+        name,
+        value_channel_bound_names(scope.knowledge_base, name),
+      )
+        |> signatures.supplied_slots(positions)
+        |> abstract_over_slots(effects.declared_effects(
+          scope.knowledge_base,
+          name,
+        )),
+      memo,
+    )
+  }
+}
+
+// What a function hands back as the operator its `where returns` clause
+// states: its summary's result over the callback positions of its return type,
+// its parameters spelled as callers bind them and every other variable read as
+// `[Unknown]`.
+fn callable_view(
+  scope: ValueScope,
+  function: Function,
+  memo: Memo,
+) -> #(Result(EffectTerm, ReturnedOperatorReason), Memo) {
+  let positions = case function.return {
+    Some(return_type) ->
+      signatures.returned_callback_positions(
+        return_type,
+        scope.cache.fn_alias_types,
+      )
+      |> result.replace_error(ReturnIsNotAFunction)
+    None -> Error(NoReturnAnnotation)
+  }
+  case positions {
+    Error(reason) -> #(Error(reason), memo)
+    Ok(positions) -> {
+      let #(read, memo) = function_summary(scope, function.name, memo)
+      case read {
+        None -> #(Error(UnresolvedReturnTail), memo)
+        Some(read) ->
+          published_result(scope, read.entry.summary, positions, memo)
+      }
+    }
+  }
+}
+
+// A summary's result as the operator its function publishes: over
+// `positions`, its parameters spelled as callers bind them and every other
+// variable read as `[Unknown]`.
+fn published_result(
+  scope: ValueScope,
+  summary: latent.Summary,
+  positions: List(Int),
+  memo: Memo,
+) -> #(Result(EffectTerm, ReturnedOperatorReason), Memo) {
+  let #(term, memo) =
+    latent.print(summary.result, positions, value_host(scope), memo)
+  let renamed =
+    list.map(summary.params, fn(param) { #(param.var, TVar(param.name)) })
+    |> dict.from_list
+  let published =
+    effect_term.normalize(effect_term.subst(term, renamed))
+    |> collapse_phantom_vars(
+      set.from_list(list.map(summary.params, fn(param) { param.name })),
+    )
+  #(compute_returned_operator_result(published), memo)
+}
+
+// Each public function's returned operator as today's computation states it
+// and as its summary does, side by side.
+@internal
+pub fn callable_views(
+  module: Module,
+  module_path: String,
+  knowledge_base: KnowledgeBase,
+  registry: SignatureRegistry,
+  reading: typeinfo.ModuleReading,
+  package_targets: types.PackageTargets,
+) -> List(
+  #(
+    String,
+    Result(EffectTerm, ReturnedOperatorReason),
+    Result(EffectTerm, ReturnedOperatorReason),
+  ),
+) {
+  let ModuleContext(context:, cache:, function_map:) =
+    module_context(
+      module,
+      module_path,
+      knowledge_base,
+      reading,
+      package_targets,
+    )
+  let memo =
+    module_memo(module, module_path, knowledge_base, reading, package_targets)
+  public_definitions(module, function_map)
+  |> list.filter(fn(definition) {
+    !foreign_definition(definition, package_targets)
+  })
+  |> list.map_fold(memo, fn(memo, definition) {
+    let #(row, memo) = {
+      use knowledge_base, memo <- walk_body(
+        definition,
+        package_targets,
+        knowledge_base,
+        memo,
+      )
+      let #(old, memo) =
+        compute_returned_operator(
+          definition.definition,
+          context,
+          function_map,
+          knowledge_base,
+          set.new(),
+          registry,
+          reading,
+          cache,
+          memo,
+        )
+      let scope =
+        ValueScope(
+          function_map:,
+          context:,
+          knowledge_base:,
+          registry:,
+          reading:,
+          cache:,
+          bounds: [],
+          lexicon: empty_lexicon(),
+          operators: dict.new(),
+          visited: set.new(),
+        )
+      let #(new, memo) = callable_view(scope, definition.definition, memo)
+      #(#(definition.definition.name, old, new), memo)
+    }
+    #(memo, row)
+  })
+  |> fn(pair) { pair.1 }
 }
 
 // Whether every free variable of a `where returns` clause is a real callback
