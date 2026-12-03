@@ -20,9 +20,64 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `[Unknown]`. A clause over a function whose return type is neither written
   nor inferred as a function, or whose result graded cannot follow, stays
   unproved.
+- A function value is read through what its function's body does wherever
+  it is called or handed to code that may run it: a closure or capture
+  applied, a module function handed to a parameter that runs it, an operator
+  parameter's included, a choice of functions and closures applied option by
+  option, and a returned function applied straight away to a higher-order
+  argument. `ffi.run_twice(outer)` over `fn outer() { loud }` read
+  `[Unknown]` and now reads `[Stdout]`; `call_next(apply_next)`, where
+  `apply_next(k)` hands `k` the module's printing `loud`, reads `[Stdout]`
+  where it read `[Unknown]`; and a decoder continuation named by function,
+  whose result holds no function, no longer adds `[Unknown]`. Recursion
+  through function values settles where the cycle's summaries do: two
+  functions handing each other to a runner through captures read `[Stdout]`
+  where they read `[Stdout, Unknown]`.
 
 ### Fixed
 
+- A function a call returns, applied to arguments, binds each callback to
+  the argument at its own position in the returned function's type, written
+  or inferred. `producer.make()(True, loud)` over
+  `pub fn make() -> fn(Bool, fn() -> Nil) -> Nil` read `[]`, and
+  `check app.main : []` passed; it now reads `[Stdout]`, and the check
+  fails. A value piped into such a call through a capture binds at the
+  capture's place: `loud |> producer.make()(True, _)` read `[]` and now reads
+  `[Stdout]`. Piped into a call whose callee is itself an expression, a value
+  follows the compiler wherever the arity of the function the callee
+  evaluates to is known. That arity is read from the function's inferred
+  type, the written return type of the function producing it, the
+  parameters of an inline or `let`-bound closure, or the signature of the
+  function a block names, defined in the module or imported, through its
+  module's alias or a renamed import. With one parameter more than the call
+  writes, the piped value comes first, so `loud |> producer.first()(True)`
+  over `pub fn first() -> fn(fn() -> Nil, Bool) -> Nil` read `[]` and now
+  reads `[Stdout]`; with any other count, the call is charged as written
+  and the application of what it returns to the piped value is unresolved.
+  Where nothing gives the arity, or the targets' inferred types disagree on
+  it, that application is unresolved too. Every reading of the call follows
+  the same rule, so `loud |> { box }(quiet)`, where `box` wires its first
+  argument into a record's field, violates a `check` on that field's budget
+  as `box(loud, quiet)` does. An operator with one binder for each
+  parameter of the returned function binds them in order, whatever the type
+  says about which parameters are callbacks:
+  `where returns : fn(flag, f) -> [f]` over a producer returning
+  `fn(Bool, fn() -> Nil) -> Nil` charges the callback passed second. Where
+  the types do not otherwise match the returned operator, the application
+  reads `[Unknown]`, and the functions passed to it are not charged:
+  `where returns : fn(a, b, c) -> [a]` over the same producer reads
+  `producer.make()(True, loud)` as `[Unknown]`. Where the written and the
+  inferred types disagree, where neither decides the positions, or where
+  neither gives any, an application with as many arguments as the operator
+  has binders binds them in order, and one with any other count reads
+  `[Unknown]` beside what the arguments it may run cost, also where the
+  operator is one of several functions a value may hold.
+- A call through a name that shadows an imported module, in a function built
+  on two targets the type inference reads one at a time, is decided only
+  where both readings resolve the access alike. Where one target's reading
+  declines the function, or resolves the access otherwise, the call reads
+  `[Unknown]` and `why` names that target (`read otherwise on javascript`);
+  it read the first target's resolution alone.
 - A positional construction of a type defined once per target with `@target`
   reads the fields of the definition built on the targets of the body that
   writes it, in a package naming no target too: `check app.main : []` over a

@@ -186,7 +186,8 @@ pub fn a_name_reads_the_binder_it_named_where_written_test() {
     "effects app.shadowed_import : [Unknown]",
     // The record stored the first `g`, which prints.
     "effects app.traced_let_rebinding : [Stdout]",
-    "effects app.use_param_call : [Unknown]",
+    // The `use` callback's own `f`, which `with_loud` hands `loud`.
+    "effects app.use_param_call : [Stdout]",
   ])
 }
 

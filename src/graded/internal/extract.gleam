@@ -1224,6 +1224,10 @@ pub type ExtractResult {
     unknown_apps: List(glance.Span),
     // Spans of the `echo` expressions, each a write to standard error.
     echoes: List(glance.Span),
+    // Each `left |> callee(args)` whose callee is neither a name nor a field
+    // access, read as `callee(args)(left)`: the written call, and the
+    // application of its result to `left` among `unknown_apps`.
+    piped_calls: List(PipedCall),
     call_args: Dict(#(Int, Int), List(CallArgument)),
     // Every custom-type value the walked body constructs, direct constructions
     // and record updates alike. A field `check` weighs the values a package
@@ -1235,6 +1239,31 @@ pub type ExtractResult {
     // against girard's for the same span.
     ambiguous: List(AmbiguousCall),
   )
+}
+
+// A compound pipe, `left |> callee(args)`: the call's span, the span of
+// `callee` and what it is, how many arguments the call writes, and the
+// arguments that read it as `callee(left, args)`, the compiler's reading where
+// the function `callee` evaluates to takes one argument more than the call
+// writes.
+pub type PipedCall {
+  PipedCall(
+    span: glance.Span,
+    callee: glance.Span,
+    function: PipedCallee,
+    written: Int,
+    inserted: List(CallArgument),
+  )
+}
+
+// What a compound pipe's callee evaluates to, where its own text says: an
+// inline closure taking `arity` parameters, the module's own function `name`,
+// or the imported function `name`.
+pub type PipedCallee {
+  PipedClosure(arity: Int)
+  PipedFunction(name: String)
+  PipedImport(name: QualifiedName)
+  PipedOther
 }
 
 // One `name.label(args)` whose callee is a field access, recorded before it is
@@ -1712,6 +1741,7 @@ fn is_constructor_name(name: String) -> Bool {
 // Env-captured function refs beat import-based resolution.
 fn resolve_variable_call(
   name: String,
+  at: glance.Span,
   span: glance.Span,
   context: ImportContext,
   env: Env,
@@ -1735,7 +1765,7 @@ fn resolve_variable_call(
     // `call_args` under `span.start` by `merge_with_args`).
     BoundReturnedOperator(callee, producer_args) ->
       ExtractResult(..empty(), direct_ops: [
-        types.DirectOperatorCall(callee, producer_args, span),
+        types.DirectOperatorCall(callee, producer_args, span, at),
       ])
     // A let-bound closure applied directly: `let h = fn(x) { ... }; h(a)`. Emit
     // a direct-closure call carrying the lifted operator source so the checker
@@ -1749,7 +1779,7 @@ fn resolve_variable_call(
     // A let-bound `case` of functions applied directly: `let op = case c { … };
     // op(a)`. Each option makes the call its branch would make, read where the
     // `case` sits, and every one reads this call's arguments under the span.
-    BoundChoice(calls:, ..) -> called_options(calls, span, CalledAtLet)
+    BoundChoice(calls:, ..) -> called_options(calls, at, span, CalledAtLet)
     // A called let-bound alias (`let f = uppercase; f(x)`): a local call on the
     // aliased path, so a parameter alias resolves via the parameter's bound and
     // shadows an unqualified import of the same name, rather than the call-site
@@ -2777,11 +2807,15 @@ fn extract_from_expression(
       )
 
     // Unqualified or local call: println(x) or helper(x)
-    glance.Call(location: span, function: glance.Variable(_, name), arguments:) ->
+    glance.Call(
+      location: span,
+      function: glance.Variable(location: at, name:),
+      arguments:,
+    ) ->
       merge(
         unqualified_construction(name, arguments, span, context, env),
         merge_with_args(
-          resolve_variable_call(name, span, context, env),
+          resolve_variable_call(name, at, span, context, env),
           extract_from_arguments(arguments, context, env),
           span,
           classify_arguments(arguments, context, env, 0),
@@ -3017,7 +3051,7 @@ fn extract_pipe_target(
 
     glance.Variable(location: span, name:) ->
       attach_pipe_args(
-        resolve_variable_call(name, span, context, env),
+        resolve_variable_call(name, span, span, context, env),
         span,
         pipe_args,
       )
@@ -3073,9 +3107,13 @@ fn extract_pipe_target(
         list.append(pipe_args, classify_arguments(arguments, context, env, 1)),
       )
 
-    glance.Call(location: span, function: glance.Variable(_, name), arguments:) ->
+    glance.Call(
+      location: span,
+      function: glance.Variable(location: at, name:),
+      arguments:,
+    ) ->
       merge_with_args(
-        resolve_variable_call(name, span, context, env),
+        resolve_variable_call(name, at, span, context, env),
         extract_from_arguments(arguments, context, env),
         span,
         list.append(pipe_args, classify_arguments(arguments, context, env, 1)),
@@ -3128,9 +3166,56 @@ fn extract_pipe_target(
         )
       piped_call(function_expression, span, context, env, arguments, args)
       |> result.lazy_unwrap(fn() {
-        extract_from_expression(expression, context, env)
+        applied_expression(
+          function_expression,
+          arguments,
+          args,
+          span,
+          context,
+          env,
+        )
       })
     }
+
+    // `left |> callee(args)` with a callee no name or field access spells — a
+    // producer's call, a block, a `case`. The compiler places the piped value
+    // first where the callee takes one argument more than the call writes, and
+    // otherwise applies the call's result to it. Which one is the callee's
+    // type's to say: the call is applied as written, the application of its
+    // result to the piped value is unresolved, and the arguments of the other
+    // reading are kept beside them.
+    glance.Call(location: span, function: callee, arguments:) ->
+      merge(
+        extract_expression_call(callee, arguments, span, context, env),
+        ExtractResult(..empty(), unknown_apps: [span], piped_calls: [
+          PipedCall(
+            span:,
+            callee: callee.location,
+            function: case classify_expression(callee, context, env) {
+              types.Closure(params:, ..) -> PipedClosure(list.length(params))
+              LocalRef(name:, scope: types.ModuleDefinition) ->
+                PipedFunction(name)
+              FunctionRef(name:) -> PipedImport(name)
+              LocalRef(scope: types.LexicalBinding(..), ..)
+              | types.ReturnedOperator(..)
+              | types.CallResult(..)
+              | types.Choice(..)
+              | ConstructorRef
+              | types.ReceiverPath(..)
+              | Constructed(..)
+              | types.Updated(..)
+              | types.Composite(..)
+              | OtherExpression
+              | types.Capture(..) -> PipedOther
+            },
+            written: list.length(arguments),
+            inserted: list.append(
+              pipe_args,
+              classify_arguments(arguments, context, env, 1),
+            ),
+          ),
+        ]),
+      )
 
     // Any other shape — handle normally; no arg tracking.
     _ -> extract_from_expression(expression, context, env)
@@ -3191,9 +3276,9 @@ fn piped_call(
         args,
       ))
 
-    glance.Variable(name:, ..) ->
+    glance.Variable(location: at, name:) ->
       Ok(merge_with_args(
-        resolve_variable_call(name, span, context, env),
+        resolve_variable_call(name, at, span, context, env),
         arguments,
         span,
         args,
@@ -3251,7 +3336,12 @@ fn pipe_into_operator_value(
       attach_pipe_args(
         merge(
           extract_from_expression(expression, context, env),
-          called_options(option_calls(options, env), span, CalledInPlace),
+          called_options(
+            option_calls(options, env),
+            expression.location,
+            span,
+            CalledInPlace,
+          ),
         ),
         span,
         pipe_args,
@@ -3283,12 +3373,27 @@ fn extract_expression_call(
   context: ImportContext,
   env: Env,
 ) -> ExtractResult {
-  let base =
-    merge(
-      extract_from_expression(callee, context, env),
-      extract_from_arguments(arguments, context, env),
-    )
-  let call_args = classify_arguments(arguments, context, env, 0)
+  applied_expression(
+    callee,
+    extract_from_arguments(arguments, context, env),
+    classify_arguments(arguments, context, env, 0),
+    span,
+    context,
+    env,
+  )
+}
+
+// `extract_expression_call` over arguments already walked (`arguments`) and
+// classified (`call_args`), as a capture piped into places them.
+fn applied_expression(
+  callee: Expression,
+  arguments: ExtractResult,
+  call_args: List(CallArgument),
+  span: glance.Span,
+  context: ImportContext,
+  env: Env,
+) -> ExtractResult {
+  let base = merge(extract_from_expression(callee, context, env), arguments)
   case classify_expression(callee, context, env) {
     types.Closure(params, captures, body) ->
       merge_with_args(
@@ -3300,7 +3405,12 @@ fn extract_expression_call(
     types.Choice(options) ->
       merge_with_args(
         base,
-        called_options(option_calls(options, env), span, CalledInPlace),
+        called_options(
+          option_calls(options, env),
+          callee.location,
+          span,
+          CalledInPlace,
+        ),
         span,
         call_args,
       )
@@ -3309,7 +3419,12 @@ fn extract_expression_call(
       merge_with_args(
         base,
         ExtractResult(..empty(), direct_ops: [
-          types.DirectOperatorCall(producer, producer_args, span),
+          types.DirectOperatorCall(
+            producer,
+            producer_args,
+            span,
+            callee.location,
+          ),
         ]),
         span,
         call_args,
@@ -3455,19 +3570,22 @@ fn local_option(name: String, scope: types.LocalScope, env: Env) -> OptionCall {
   }
 }
 
-// The calls a call of a `case` of functions at `span` makes, one per option.
+// The calls a call at `span` of a `case` of functions written at `at` makes,
+// one per option.
 fn called_options(
   calls: List(OptionCall),
+  at: glance.Span,
   span: glance.Span,
   site: ClosureCallSite,
 ) -> ExtractResult {
   list.fold(calls, empty(), fn(accumulated, call) {
-    merge(accumulated, called_option(call, span, site))
+    merge(accumulated, called_option(call, at, span, site))
   })
 }
 
 fn called_option(
   call: OptionCall,
+  at: glance.Span,
   span: glance.Span,
   site: ClosureCallSite,
 ) -> ExtractResult {
@@ -3478,7 +3596,7 @@ fn called_option(
       ExtractResult(..empty(), resolved: [ResolvedCall(name, span)])
     ProducerOption(callee:, args:) ->
       ExtractResult(..empty(), direct_ops: [
-        types.DirectOperatorCall(callee, args, span),
+        types.DirectOperatorCall(callee, args, span, at),
       ])
     ClosureOption(params:, captures:, body:) ->
       closure_call(params, captures, body, span, site)
@@ -5316,6 +5434,7 @@ fn empty() -> ExtractResult {
     direct_closure_ops: [],
     unknown_apps: [],
     echoes: [],
+    piped_calls: [],
     call_args: dict.new(),
     constructions: [],
     ambiguous: [],
@@ -5335,6 +5454,7 @@ fn merge(left: ExtractResult, right: ExtractResult) -> ExtractResult {
     ),
     unknown_apps: list.append(left.unknown_apps, right.unknown_apps),
     echoes: list.append(left.echoes, right.echoes),
+    piped_calls: list.append(left.piped_calls, right.piped_calls),
     call_args: dict.merge(left.call_args, right.call_args),
     constructions: list.append(left.constructions, right.constructions),
     ambiguous: list.append(left.ambiguous, right.ambiguous),

@@ -14409,6 +14409,36 @@ pub fn wired_loud_closure() -> Handler {
   ])
 }
 
+// A template wiring its first argument, called through a compound pipe whose
+// block names it: the piped value is that first argument. Piping the printer
+// in violates the budget, as passing it first does; piping the quiet function
+// in, beside the printer, does not.
+pub fn a_template_piped_into_wires_the_piped_value_test() {
+  let template = handler_sites <> "
+fn box(cb: fn() -> Nil, _ignored: fn() -> Nil) -> Handler {
+  Handler(cb)
+}
+"
+  field_check_lines("field_check_piped_template", pure_budget, template <> "
+pub fn piped() -> Handler {
+  loud |> { box }(quiet)
+}
+
+pub fn piped_quiet() -> Handler {
+  quiet |> { box }(loud)
+}
+
+pub fn explicit() -> Handler {
+  box(loud, quiet)
+}
+").violations
+  |> list.sort(string.compare)
+  |> should.equal([
+    "build/field_check_piped_template/proj.gleam: explicit wires proj.Handler.run with effects [Stdout] but the field is declared []",
+    "build/field_check_piped_template/proj.gleam: piped wires proj.Handler.run with effects [Stdout] but the field is declared []",
+  ])
+}
+
 pub fn a_site_wiring_an_untraceable_value_is_unproved_test() {
   // The limit is graded's, so the line says what could not be proved and never
   // that the code violates anything — and still exits the run non-zero, which
@@ -18650,25 +18680,25 @@ pub fn a_called_case_of_functions_writes_each_branch_test() {
   // `a` and `act` are also functions of the module, which read `[]`. The
   // parameter answers, in place and through a `let`, as it does passed on
   // (`run_shadowed`), and a parameter the body rebinds after the `let` is
-  // still the one the branch named. What `act` is handed reads as the
-  // branch-wise twin reads it.
+  // still the one the branch named. What `act` is handed, the declared `loud`,
+  // reads as the branch-wise twin reads it.
   expect_lines(lines, [
     "effects called_choice.choose(a: [a]) : [a]",
     "effects called_choice.choose_let(a: [a]) : [a]",
     "effects called_choice.run_shadowed(a: [a]) : [a]",
     "effects called_choice.rebound_after_let(a: [a]) : [Db, a]",
-    "effects called_choice.choose_op(act: [act]) : [act([Unknown])]",
-    "effects called_choice.choose_op_let(act: [act]) : [act([Unknown])]",
-    "effects called_choice.choose_op_twin(act: [act]) : [act([Unknown])]",
+    "effects called_choice.choose_op(act: [act]) : [act([Stdout])]",
+    "effects called_choice.choose_op_let(act: [act]) : [act([Stdout])]",
+    "effects called_choice.choose_op_twin(act: [act]) : [act([Stdout])]",
   ])
   // A branch calling `make_at()` charges what the call of the function it
-  // returns charges on its own: the declared operator binds one callback, so
-  // the leading `Int` lands on it and the call reads `[Unknown]` beside
+  // returns charges on its own: the declared operator's one binder is the
+  // returned function's callback at position 1, so `cb` lands on it beside
   // `[Disk]`, as `let h = make_at()` then `h(1, cb)` does.
   expect_lines(lines, [
-    "effects called_choice.returned_inline(cb: [cb]) : [Disk, Net, Unknown, cb]",
-    "effects called_choice.returned_let(cb: [cb]) : [Disk, Net, Unknown, cb]",
-    "effects called_choice.returned_alone : [Disk, Net, Unknown]",
+    "effects called_choice.returned_inline(cb: [cb]) : [Disk, Net, cb]",
+    "effects called_choice.returned_let(cb: [cb]) : [Disk, Net, cb]",
+    "effects called_choice.returned_alone(cb: [cb]) : [Disk, Net, cb]",
   ])
 }
 

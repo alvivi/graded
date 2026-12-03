@@ -82,6 +82,9 @@ pub type SignatureRegistry {
     // callbacks: what a declaration without bounds charges a callback
     // argument through. No other lookup reads them.
     callback_signatures: Dict(QualifiedName, List(ParameterInfo)),
+    // What each function's written return type says of the function it
+    // returns, where it is one.
+    returns: Dict(QualifiedName, Returned),
     // Every custom type and alias of the run, for the questions a signature's
     // declared types are asked: is it a function, can it hold one.
     types: typedefs.TypeRegistry,
@@ -90,6 +93,27 @@ pub type SignatureRegistry {
     // What each of those types can hold, solved once for the run's container
     // policy.
     shapes: typedefs.Shapes,
+  )
+}
+
+// What a written type says of where a function's callbacks sit.
+pub type Placement {
+  // Every argument's type decided: the positions of the functions.
+  Placed(positions: List(Int))
+  // An argument whose type the module's own definitions cannot decide, or
+  // two `@target` variants that disagree.
+  Undecided
+}
+
+// What a written return type says of the function it returns: where its
+// callbacks sit, how many parameters it takes and their types, read in the
+// module's scope on the targets the function is built on, where every variant
+// says the same.
+pub type Returned {
+  Returned(
+    placement: Placement,
+    arity: Option(Int),
+    parameters: Option(List(types.TypeExpr)),
   )
 }
 
@@ -124,6 +148,7 @@ pub fn empty() -> SignatureRegistry {
   SignatureRegistry(
     signatures: dict.new(),
     callback_signatures: dict.new(),
+    returns: dict.new(),
     types: typedefs.empty(),
     kinds: typedefs.no_kinds(),
     shapes: typedefs.no_shapes(),
@@ -147,6 +172,9 @@ pub fn without_modules(
       registry.callback_signatures,
       dict.from_list(held),
     ),
+    returns: dict.filter(registry.returns, fn(name, _) {
+      !set.contains(modules, name.module)
+    }),
   )
 }
 
@@ -161,6 +189,7 @@ pub fn merge(a: SignatureRegistry, b: SignatureRegistry) -> SignatureRegistry {
       a.callback_signatures,
       b.callback_signatures,
     ),
+    returns: dict.merge(a.returns, b.returns),
     types:,
     // Solved for `a`'s types, they still answer when `b` brings none.
     kinds: case typedefs.is_empty(b.types) {
@@ -184,6 +213,48 @@ pub fn lookup_callbacks(
   case lookup(registry, name) {
     Some(params) -> Some(params)
     None -> option.from_result(dict.get(registry.callback_signatures, name))
+  }
+}
+
+// What a function's written return type says of the callback positions of
+// the function it returns; `None` where no return type is written or it is
+// not a function.
+pub fn lookup_returned(
+  registry: SignatureRegistry,
+  name: QualifiedName,
+) -> Option(Placement) {
+  dict.get(registry.returns, name)
+  |> option.from_result
+  |> option.map(fn(returned) { returned.placement })
+}
+
+// How many parameters the function a function's written return type names
+// takes; `None` where no return type says.
+pub fn lookup_returned_arity(
+  registry: SignatureRegistry,
+  name: QualifiedName,
+) -> Option(Int) {
+  dict.get(registry.returns, name)
+  |> option.from_result
+  |> option.then(fn(returned) { returned.arity })
+}
+
+// The positions of the function `name` returns whose written type reads as a
+// function, the aliases it names followed wherever they are defined.
+pub fn returned_function_positions(
+  registry: SignatureRegistry,
+  name: QualifiedName,
+) -> List(Int) {
+  case dict.get(registry.returns, name) {
+    Ok(Returned(parameters: Some(parameters), ..)) ->
+      list.index_map(parameters, fn(parameter, index) { #(parameter, index) })
+      |> list.filter_map(fn(entry) {
+        case typedefs.function_kind(entry.0, registry.kinds) {
+          typedefs.IsFunction(..) -> Ok(entry.1)
+          typedefs.NotFunction | typedefs.UnresolvedFunctionKind -> Error(Nil)
+        }
+      })
+    Ok(Returned(parameters: None, ..)) | Error(Nil) -> []
   }
 }
 
@@ -418,6 +489,33 @@ pub fn from_glance_module_on(
       )
     }
   }
+  let shared = local_types_on(module, targets)
+  let returns =
+    list.fold(module.functions, dict.new(), fn(acc, definition) {
+      let name =
+        QualifiedName(module: module_path, function: definition.definition.name)
+      let built = extract.compiled_targets(definition, targets)
+      let local = case built == targets {
+        True -> shared
+        False -> local_types_on(module, built)
+      }
+      case
+        option.then(definition.definition.return, written_return(
+          _,
+          local,
+          scope(definition),
+        ))
+      {
+        Some(returned) ->
+          dict.upsert(acc, name, fn(existing) {
+            case existing {
+              Some(earlier) -> agreed_returns(earlier, returned)
+              None -> returned
+            }
+          })
+        None -> acc
+      }
+    })
   let signatures =
     list.fold(module.functions, dict.new(), fn(acc, definition) {
       let parameters =
@@ -440,10 +538,185 @@ pub fn from_glance_module_on(
   SignatureRegistry(
     signatures:,
     callback_signatures: dict.new(),
+    returns:,
     types: typedefs.empty(),
     kinds: typedefs.no_kinds(),
     shapes: typedefs.no_shapes(),
   )
+}
+
+// A module's own type names as `targets` build them: each alias by what it
+// spells, and the custom types.
+type LocalTypes {
+  LocalTypes(
+    aliases: Dict(String, glance.Type),
+    // Each alias's generic parameters, where every definition built here
+    // names the same ones.
+    parameters: Dict(String, List(String)),
+    customs: Set(String),
+  )
+}
+
+fn local_types_on(module: Module, targets: Set(String)) -> LocalTypes {
+  let built = fn(definition: Definition(a)) {
+    !set.is_empty(extract.compiled_targets(definition, targets))
+  }
+  let aliases = list.filter(module.type_aliases, built)
+  LocalTypes(
+    aliases: typedefs.type_alias_map(aliases),
+    parameters: list.fold(aliases, dict.new(), fn(acc, definition) {
+      let glance.TypeAlias(name:, parameters:, ..) = definition.definition
+      case dict.get(acc, name) {
+        Ok(earlier) if earlier != parameters -> dict.insert(acc, name, [])
+        Ok(_) | Error(Nil) -> dict.insert(acc, name, parameters)
+      }
+    }),
+    customs: list.filter(module.custom_types, built)
+      |> list.map(fn(definition) { definition.definition.name })
+      |> set.from_list,
+  )
+}
+
+// What two `@target` variants' return types say together: each part where
+// both say the same, else an undecided placement and no arity.
+fn agreed_returns(earlier: Returned, later: Returned) -> Returned {
+  Returned(
+    placement: case earlier.placement == later.placement {
+      True -> later.placement
+      False -> Undecided
+    },
+    arity: case earlier.arity == later.arity {
+      True -> later.arity
+      False -> None
+    },
+    parameters: case earlier.parameters == later.parameters {
+      True -> later.parameters
+      False -> None
+    },
+  )
+}
+
+// What a written return type says of the function it returns, its names read
+// through `local` and its parameters' types resolved in `scope`; `None` where
+// it is not a function.
+fn written_return(
+  type_: glance.Type,
+  local: LocalTypes,
+  scope: typedefs.ModuleScope,
+) -> Option(Returned) {
+  case written_kind(type_, local, set.new()) {
+    WrittenFunction(parameters:, seen:) ->
+      list.index_map(parameters, fn(parameter, index) {
+        case written_kind(parameter, local, seen) {
+          WrittenFunction(..) -> Ok(Some(index))
+          WrittenValue -> Ok(None)
+          WrittenUndecided -> Error(Nil)
+        }
+      })
+      |> result.all
+      |> result.map(fn(positions) { Placed(option.values(positions)) })
+      |> result.unwrap(Undecided)
+      |> Returned(
+        arity: Some(list.length(parameters)),
+        parameters: Some(list.map(parameters, typedefs.resolve_in(scope, _))),
+      )
+      |> Some
+    WrittenValue -> None
+    WrittenUndecided ->
+      Some(Returned(placement: Undecided, arity: None, parameters: None))
+  }
+}
+
+// A written type as the module's own definitions read it.
+type WrittenKind {
+  // A function type, and the aliases followed to reach it.
+  WrittenFunction(parameters: List(glance.Type), seen: Set(String))
+  // A tuple, a prelude type, or a custom type the module builds.
+  WrittenValue
+  // A type variable, a hole, an imported name, or one no definition built
+  // here places.
+  WrittenUndecided
+}
+
+// A written type as `local` reads it, past the aliases `seen` already
+// followed.
+fn written_kind(
+  type_: glance.Type,
+  local: LocalTypes,
+  seen: Set(String),
+) -> WrittenKind {
+  let #(type_, seen) = written_alias(type_, local, seen)
+  case type_ {
+    glance.FunctionType(parameters:, ..) -> WrittenFunction(parameters:, seen:)
+    glance.TupleType(..) -> WrittenValue
+    glance.NamedType(name:, module: None, ..) ->
+      case set.contains(local.customs, name) || typedefs.is_prelude_type(name) {
+        True -> WrittenValue
+        False -> WrittenUndecided
+      }
+    glance.NamedType(module: Some(_), ..)
+    | glance.VariableType(..)
+    | glance.HoleType(..) -> WrittenUndecided
+  }
+}
+
+// A written type with module-local aliases followed as far as they go, each
+// alias's generic parameters read as the arguments it is written with, and
+// the aliases followed. An alias a cycle closes on, or one written with more
+// or fewer arguments than it has parameters, is its own answer.
+fn written_alias(
+  type_: glance.Type,
+  local: LocalTypes,
+  seen: Set(String),
+) -> #(glance.Type, Set(String)) {
+  case type_ {
+    glance.NamedType(name:, module: None, parameters: arguments, ..) ->
+      case set.contains(seen, name), dict.get(local.aliases, name) {
+        False, Ok(aliased) ->
+          case
+            dict.get(local.parameters, name)
+            |> result.unwrap([])
+            |> list.strict_zip(arguments)
+          {
+            Ok(bound) ->
+              written_alias(
+                written_substituted(aliased, dict.from_list(bound)),
+                local,
+                set.insert(seen, name),
+              )
+            Error(Nil) -> #(type_, seen)
+          }
+        True, _ | False, Error(Nil) -> #(type_, seen)
+      }
+    glance.NamedType(..)
+    | glance.TupleType(..)
+    | glance.FunctionType(..)
+    | glance.VariableType(..)
+    | glance.HoleType(..) -> #(type_, seen)
+  }
+}
+
+// A written type with each variable `bound` names read as its type.
+fn written_substituted(
+  type_: glance.Type,
+  bound: Dict(String, glance.Type),
+) -> glance.Type {
+  let each = list.map(_, written_substituted(_, bound))
+  case type_ {
+    glance.VariableType(name:, ..) ->
+      dict.get(bound, name) |> result.unwrap(type_)
+    glance.NamedType(location:, name:, module:, parameters:) ->
+      glance.NamedType(location:, name:, module:, parameters: each(parameters))
+    glance.TupleType(location:, elements:) ->
+      glance.TupleType(location:, elements: each(elements))
+    glance.FunctionType(location:, parameters:, return:) ->
+      glance.FunctionType(
+        location:,
+        parameters: each(parameters),
+        return: written_substituted(return, bound),
+      )
+    glance.HoleType(..) -> type_
+  }
 }
 
 // The parameters of two `@target` variants of one function: each one's
@@ -492,6 +765,7 @@ pub fn from_single_function(
       ),
     ]),
     callback_signatures: dict.new(),
+    returns: dict.new(),
     types: typedefs.empty(),
     kinds: typedefs.no_kinds(),
     shapes: typedefs.no_shapes(),

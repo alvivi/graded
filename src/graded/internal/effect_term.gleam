@@ -159,6 +159,17 @@ pub fn free_vars(term: EffectTerm) -> Set(String) {
   }
 }
 
+// How many nodes a term holds: the work it costs to handle.
+pub fn size(term: EffectTerm) -> Int {
+  case term {
+    TLabels(labels) -> 1 + set.size(labels)
+    TTop | TVar(_) -> 1
+    TApp(operator, arg) -> 1 + size(operator) + size(arg)
+    TAbs(_, body) -> 1 + size(body)
+    TUnion(terms) -> list.fold(terms, 1, fn(n, one) { n + size(one) })
+  }
+}
+
 // Whether a term binds every effect variable it mentions. A ground term means
 // the same thing wherever it is read, which is what lets one be trusted without
 // the substitution a free variable would otherwise need.

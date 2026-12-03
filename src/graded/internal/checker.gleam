@@ -9,6 +9,7 @@ import gleam/int
 import gleam/list
 import gleam/option.{type Option, None, Some}
 import gleam/order
+import gleam/pair
 import gleam/result
 import gleam/set.{type Set}
 import gleam/string
@@ -38,7 +39,7 @@ import graded/internal/types.{
   FieldReturnsClause, FieldSiteViolation, FunctionSkipped,
   MeaninglessBoundWarning, NoKnownEffects, NoResolutionAtSpan, NoTypedEvidence,
   NonCallableFieldCheckWarning, NonCallableReturnViolation, NotACallTarget,
-  ParamBound, ProvedFieldCall, ProvedModuleCall, QualifiedName,
+  ParamBound, ProvedFieldCall, ProvedModuleCall, QualifiedName, ReadOtherwiseOn,
   ReceiverNotNominal, ReceiverTypeUnknown, ReceiverTypeUnresolved,
   ResolutionMismatch, ReturnIsNotAFunction, ReturnsClauseViolation,
   StaleFunctionAssumeWarning, StaleReturnsClauseWarning, SyntaxModule, TUnion,
@@ -83,6 +84,7 @@ pub fn check(
       knowledge_base,
       reading,
       package_targets,
+      registry,
     )
 
   // One memo table threaded across every annotation: same-module callees shared
@@ -90,7 +92,14 @@ pub fn check(
   let #(_memo, results) =
     list.map_fold(
       annotations,
-      module_memo(module, module_path, knowledge_base, reading, package_targets),
+      module_memo(
+        module,
+        module_path,
+        knowledge_base,
+        reading,
+        package_targets,
+        registry,
+      ),
       fn(memo, annotation) {
         let #(result, memo) =
           check_annotation(
@@ -164,6 +173,7 @@ pub fn infer_with_returns(
       knowledge_base,
       reading,
       package_targets,
+      registry,
     )
 
   // Seed param bounds from existing `check` annotations only — `effects`
@@ -186,7 +196,14 @@ pub fn infer_with_returns(
   let #(_memo, read) =
     list.map_fold(
       public_definitions(module, function_map),
-      module_memo(module, module_path, knowledge_base, reading, package_targets),
+      module_memo(
+        module,
+        module_path,
+        knowledge_base,
+        reading,
+        package_targets,
+        registry,
+      ),
       fn(memo, definition) {
         let param_bounds =
           dict.get(bounds_map, definition.definition.name)
@@ -1394,6 +1411,7 @@ pub fn explain(
           knowledge_base,
           reading,
           package_targets,
+          registry,
         ),
         module_memo(
           module,
@@ -1401,6 +1419,7 @@ pub fn explain(
           knowledge_base,
           reading,
           package_targets,
+          registry,
         ),
       ))
   }
@@ -1502,7 +1521,7 @@ fn explain_definition(
       ExplainResult(
         blocks: explained,
         classifications: classify_definition(
-          variant.definition,
+          variant,
           module_path,
           definition_imports(
             context,
@@ -2083,9 +2102,17 @@ fn fallback_operators_on(
       knowledge_base,
       reading,
       package_targets,
+      registry,
     )
   let memo =
-    module_memo(module, module_path, knowledge_base, reading, package_targets)
+    module_memo(
+      module,
+      module_path,
+      knowledge_base,
+      reading,
+      package_targets,
+      registry,
+    )
   let #(operators, _memo) =
     dict.values(function_map)
     |> list.filter(runs_fallback_body(_, package_targets))
@@ -2393,6 +2420,7 @@ fn walk_fallbacks_on(
       knowledge_base,
       reading,
       package_targets,
+      registry,
     )
   let targets = dict.values(function_map) |> list.filter(selected)
   // One component at a time, callees first. A body reaching another fallback is
@@ -2406,7 +2434,14 @@ fn walk_fallbacks_on(
   let recursive = cache.recursive
   // Each component's walk starts from this one memo.
   let memo =
-    module_memo(module, module_path, knowledge_base, reading, package_targets)
+    module_memo(
+      module,
+      module_path,
+      knowledge_base,
+      reading,
+      package_targets,
+      registry,
+    )
   let #(settled, _knowledge_base) =
     fallback_components(targets, cache)
     |> list.fold(#(dict.new(), knowledge_base), fn(state, entry) {
@@ -2635,52 +2670,21 @@ fn module_context(
   knowledge_base: KnowledgeBase,
   reading: typeinfo.ModuleReading,
   package_targets: types.PackageTargets,
+  registry: SignatureRegistry,
 ) -> ModuleContext {
   let context =
     module_import_context(module, module_path, knowledge_base, package_targets)
   let function_map = build_function_map(module, package_targets)
-  let cache = build_scc_ids(module, context, reading.fn_typed)
   ModuleContext(
     context:,
-    cache: LocalCache(
-      ..cache,
-      collapsible: set.filter(cache.collapsible, fn(scc) {
-        !crosses_catalog(
-          dict.get(cache.members, scc) |> result.unwrap([]),
-          context,
-          knowledge_base,
-        )
-      }),
+    cache: build_scc_ids(
+      module,
+      context,
+      reading.fn_typed,
+      PipeEvidence(reading:, registry:, function_map:),
     ),
     function_map:,
   )
-}
-
-// Whether the catalog keys any member of a component, which is what takes the
-// component's one shared answer away. Collapsing pools every member's effects
-// and prices them alike, which holds while the members are mutually reachable;
-// a member the catalog answers for is charged that entry instead, cutting its
-// edges out of the component, and the pool then prices its callers for code
-// none of them reaches. Such a component is walked precisely — the collapse
-// only ever bought cost, never an answer.
-fn crosses_catalog(
-  members: List(String),
-  context: ImportContext,
-  knowledge_base: KnowledgeBase,
-) -> Bool {
-  members
-  |> list.any(fn(member) {
-    case
-      declaration_resolution(
-        knowledge_base,
-        QualifiedName(module: context.module_path, function: member),
-      )
-    {
-      Some(Resolution(origin: Some(origin), ..)) ->
-        effects.is_catalog_origin(origin)
-      Some(Resolution(origin: None, ..)) | None -> False
-    }
-  })
 }
 
 // The import half of a module's context: the per-module lookup tables a body
@@ -2750,23 +2754,21 @@ fn closure_field_operator(
   // sub-results across the fields of one module costs nothing. It is discarded,
   // so nothing computed here is reused under a different type environment.
   // Abstract over every parameter (positions 0..n-1), in order.
-  let positions = list.index_map(params, fn(_, index) { index })
-  analyze_closure(
-    params,
-    [],
-    body,
-    positions,
-    context,
-    function_map,
-    knowledge_base,
-    set.new(),
-    registry,
-    reading,
-    dict.new(),
-    dict.new(),
-    set.new(),
-    scc_ids,
-    new_memo(),
+  let scope =
+    module_scope(
+      function_map,
+      context,
+      knowledge_base,
+      registry,
+      reading,
+      scc_ids,
+    )
+  let #(closure, memo) = closure_form(scope, params, [], body, new_memo())
+  latent.print(
+    closure,
+    list.index_map(params, fn(_, index) { index }),
+    value_host(scope),
+    memo,
   ).0
 }
 
@@ -2811,9 +2813,8 @@ fn call_result_field_operator(
 // The ground effect of a function from the module under inference wired into a
 // record field. Sibling functions aren't in the knowledge base during their
 // module's inference pass, so a knowledge-base *miss* on a same-module name
-// lifts the definition out of `function_map` — the same `lift_local_function`
-// call an operator argument already makes for a same-module reference —
-// instead of collapsing to `[Unknown]`.
+// reads the definition's summary — the one an operator argument reads for a
+// same-module reference — instead of collapsing to `[Unknown]`.
 //
 // Only a ground lift is taken. A term carrying binders or free variables is an
 // operator awaiting the field call's arguments, or a summary whose sentinel
@@ -2830,9 +2831,9 @@ fn call_result_field_operator(
 // `type Config.inner`/`type Box.run` pair — then resolves here exactly as it
 // does when the function is inferred directly, instead of leaving a residual
 // field variable that `has_vars` rejects into `[Unknown]`. Sharing the enclosing
-// memo is sound for the same reason: `memo.lifts` is keyed on
-// `#(name, ancestors)` with no type-environment component, so every lift of a
-// given function must run under one environment.
+// memo is sound for the same reason: the summary table keys a function by its
+// target and lookup view, with no type-environment component, so every reading
+// of a given function must run under one environment.
 fn local_function_field_effect(
   name: types.QualifiedName,
   context: ImportContext,
@@ -2856,17 +2857,20 @@ fn local_function_field_effect(
         False -> {
           // A wired value's call supplies no callback the lift binds.
           let #(term, memo) =
-            lift_local_function(
-              name.function,
-              definition,
+            print_ref(
+              ValueScope(
+                ..module_scope(
+                  function_map,
+                  context,
+                  knowledge_base,
+                  registry,
+                  reading,
+                  scc_ids,
+                ),
+                visited:,
+              ),
+              name,
               [],
-              context,
-              function_map,
-              knowledge_base,
-              visited,
-              registry,
-              reading,
-              scc_ids,
               memo,
             )
           case is_operator_valued(term) || has_vars(term) {
@@ -3387,6 +3391,7 @@ fn undecided_reason_text(reason: UndecidedReason) -> String {
     ReceiverNotNominal -> "receiver type is not nominal"
     ResolutionMismatch(resolved:) ->
       "resolved to " <> resolved <> ", which is not this site's target"
+    ReadOtherwiseOn(target:) -> "read otherwise on " <> target
   }
 }
 
@@ -3462,8 +3467,7 @@ fn reason_clause(kind: CallKind, reason: UnknownReason) -> String {
         UnbuiltExternal ->
           ", an external declared only for a target this build does not compile,"
         UntraceableArgument -> untraceable_argument_clause
-        WidenedSummary ->
-          ", whose summary did not settle within the rounds or the work it is allowed,"
+        WidenedSummary(why:) -> widened_clause(why)
         FieldNotAnnotated(..)
         | ReceiverTypeUnresolved
         | AmbiguousShadowedReceiver(..)
@@ -3498,7 +3502,7 @@ fn reason_clause(kind: CallKind, reason: UnknownReason) -> String {
         // compiles, so the field call says what a direct call to that name says.
         UnbuiltExternal ->
           ", wired to an external declared only for a target this build does not compile,"
-        NoKnownEffects | UntraceableProducer | WidenedSummary -> ""
+        NoKnownEffects | UntraceableProducer | WidenedSummary(..) -> ""
       }
     // An undeclared external is the one reason worth stating: nothing said what
     // the foreign code does, which is why the effects stayed unresolved.
@@ -3514,11 +3518,12 @@ fn reason_clause(kind: CallKind, reason: UnknownReason) -> String {
         | UnresolvedFieldValue
         | UntraceableProducer
         | UntraceableArgument
-        | WidenedSummary -> ""
+        | WidenedSummary(..) -> ""
       }
     ReturnedOperatorCall(..) ->
       case reason {
         UntraceableProducer -> ", whose producer could not be resolved,"
+        WidenedSummary(why:) -> widened_clause(why)
         // The producer is the same `@external` a direct call reports out of
         // reach, read one channel over: what it declares about the value is no
         // more built than what it declares about the call.
@@ -3531,8 +3536,21 @@ fn reason_clause(kind: CallKind, reason: UnknownReason) -> String {
         | AmbiguousShadowedReceiver(..)
         | UntraceableReceiver
         | UnresolvedFieldValue
-        | UntraceableArgument
-        | WidenedSummary -> ""
+        | UntraceableArgument -> ""
+      }
+    InlineFunctionCall | LetBoundValueCall ->
+      case reason {
+        WidenedSummary(why:) -> widened_clause(why)
+        NoKnownEffects
+        | UndeclaredExternal
+        | UnbuiltExternal
+        | FieldNotAnnotated(..)
+        | ReceiverTypeUnresolved
+        | AmbiguousShadowedReceiver(..)
+        | UntraceableReceiver
+        | UnresolvedFieldValue
+        | UntraceableProducer
+        | UntraceableArgument -> ""
       }
     // A computed receiver keeps its wording throughout — "on a computed value"
     // already states the untraceability every field reason would repeat. A
@@ -3544,11 +3562,19 @@ fn reason_clause(kind: CallKind, reason: UnknownReason) -> String {
     | CallerDeclaration(..)
     | ComputedFieldCall(..)
     | UnresolvedLocalCall(..)
-    | InlineFunctionCall
-    | LetBoundValueCall
     | ComputedValueCall
     | EchoCall
     | UnclassifiedCall -> ""
+  }
+}
+
+// The clause for a summary that widened, by what it ran out of.
+fn widened_clause(why: types.Widening) -> String {
+  case why {
+    types.RoundsExhausted ->
+      ", whose summary did not settle within the rounds it is allowed,"
+    types.TermsExhausted -> ", whose summary grew past the terms it is allowed,"
+    types.WorkExhausted -> ", whose summary spent the work it is allowed,"
   }
 }
 
@@ -3727,14 +3753,6 @@ fn sentinel_of(name: String) -> String {
   effect_term.sentinel_prefix <> name
 }
 
-// A producer parameter's bound whose *name* stays real (so a body call to the
-// param still matches, and its operator shape still looks up) but whose *effect*
-// is the sentinel var — so the summary distinguishes this param from any residual
-// of the same name until rename-back.
-fn sentinel_bound(name: String) -> ParamBound {
-  ParamBound(name, TVar(sentinel_of(name)))
-}
-
 // A lexically-unique sentinel for a returned closure's callback binder. Keyed by
 // the closure body's source position, so nested or shadowed callbacks that share
 // a source name never share a sentinel. Carries the reserved `sentinel_prefix`,
@@ -3748,17 +3766,6 @@ fn callback_binder_sentinel(start: Int, name: String) -> String {
 // True iff a term still carries unresolved (free) effect variables.
 fn has_vars(term: EffectTerm) -> Bool {
   !effect_term.is_ground(term)
-}
-
-// The variables the terms of `calls` name.
-fn calls_free_vars(calls: List(CollectedCall)) -> Set(String) {
-  list.fold(calls, set.new(), fn(named, one) {
-    let term = collected_term(one)
-    case has_vars(term) {
-      True -> set.union(named, effect_term.free_vars(term))
-      False -> named
-    }
-  })
 }
 
 // Union the effect terms of a list of collected calls, normalizing once.
@@ -3953,10 +3960,9 @@ fn without_returned_closure(function: Function) -> Function {
 
 // Module structure and memo state
 //
-// Per-module indexes threaded read-only through the analysis — the function
-// map, the call-graph SCC structure that drives same-module memoization, and
-// the memo tables — plus the alias/external classification that decides which
-// components may collapse.
+// Per-module indexes threaded read-only through the analysis: the function
+// map, the call-graph SCC structure that says which components recur, and the
+// memo tables.
 
 // Map a module's functions by name — for transitive same-module resolution —
 // keeping, for each name, the definition the package builds. A package read on
@@ -4047,18 +4053,10 @@ fn body_knowledge_base(
 }
 
 // The call-graph strongly-connected-component structure of a module, threaded
-// read-only through the analysis to drive same-module memoization (see
-// `memoized_local`). Without memoization a densely mutually-recursive module
-// (a recursive-descent parser, a `use`-chained codec) re-walks each callee once
-// per distinct call path — combinatorial blow-up. The component structure makes
-// two memo strategies possible, each keeping results identical to the
-// un-memoized walk:
-//
-// - A **collapsible** component (every member first-order) shares one
-//   full-reachability effect set across all members, computed once.
-// - Any other callee is keyed by `#(callee, visited ∩ callee's SCC)`: its
-//   result depends on the caller's `visited` only through same-SCC ancestors
-//   (the back-edges cycle-truncation cuts), so that key is exact.
+// read-only through the analysis: the summary table settles a component of
+// first-order functions with its head, and the fallback cost pass settles each
+// component by rounds. Beside it, the module's aliases and each function's
+// callback slots, read once.
 pub type LocalCache {
   LocalCache(
     // Function name → its call-graph SCC id.
@@ -4070,12 +4068,6 @@ pub type LocalCache {
     // when their fallback bodies are settled — anything else states its
     // summary on the walk that first makes it.
     recursive: Set(Int),
-    // SCC ids that may be *collapsed*: every member is first-order (no fn-typed
-    // params) and has a body. Such a component's members are all mutually
-    // reachable, so they share one full-reachability effect set — computed once
-    // and reused by name. A component with an effect-polymorphic member instead
-    // uses the precise `visited ∩ SCC` key, where the result is path-dependent.
-    collapsible: Set(Int),
     // Module-local type aliases, raw name → aliased type. Lets the returns
     // machinery resolve an aliased return type (`fn make() -> Resolver` where
     // `type Resolver = fn(...)`) to its underlying function type and callback
@@ -4087,26 +4079,22 @@ pub type LocalCache {
     // it from inside the module, not only at the module's top level.
     girard_fn_typed: dict.Dict(String, Set(String)),
     // Each function's callback slots, in declaration order — the two sources
-    // above already unioned. Derived here because the collapse decision below
-    // needs them for every function anyway, so every later reader is a lookup
+    // above already unioned. Derived once here, so every reader is a lookup
     // rather than a second walk of the signature.
     callback_slots: dict.Dict(String, List(signatures.CallbackSlot)),
   )
 }
 
 // Index a module's functions by call-graph SCC, recording for each component
-// its members, whether it is collapsible, and whether it reaches itself.
-//
-// `girard_fn_typed` carries girard's per-function fn-typed parameter names so a
-// parameter that *infers* to a function without a `fn(...)` annotation is still
-// recognised as effect-polymorphic — those, syntactic fn-typed params, and
-// `@external` functions are all excluded from collapsible components, since the
-// collapse pools members' effect *sets* and a free effect variable doesn't
-// belong to every member.
+// its members and whether it reaches itself, beside each function's callback
+// slots. `girard_fn_typed` carries girard's per-function fn-typed parameter
+// names so a parameter that *infers* to a function without a `fn(...)`
+// annotation is still recognised as one.
 pub fn build_scc_ids(
   module: Module,
   context: ImportContext,
   girard_fn_typed: dict.Dict(String, Set(String)),
+  evidence: PipeEvidence,
 ) -> LocalCache {
   let definitions =
     extract.built_functions(
@@ -4119,9 +4107,8 @@ pub fn build_scc_ids(
   // syntax-only counterpart to girard's inference: relying on girard alone here
   // is unsound under load — girard is best-effort and can decline a function
   // (e.g. when a dependency import races under concurrent disk I/O), which would
-  // silently drop a fn-typed parameter and let an effect-polymorphic function be
-  // wrongly collapsed. Resolving aliases ourselves keeps the collapse decision
-  // independent of girard's availability.
+  // silently drop a fn-typed parameter. Resolving aliases ourselves keeps the
+  // callback slots independent of girard's availability.
   let fn_alias_types = typedefs.type_alias_map(module.type_aliases)
   let callbacks =
     list.fold(definitions, dict.new(), fn(acc, definition) {
@@ -4131,28 +4118,12 @@ pub fn build_scc_ids(
         callback_slots(definition.definition, fn_alias_types, girard_fn_typed),
       )
     })
-  let needs_exact =
-    list.filter_map(definitions, fn(definition) {
-      let name = definition.definition.name
-      // Named callbacks only: a callback it discards leaves its effect the
-      // same whatever is passed, so the component still collapses.
-      let first_order =
-        dict.get(callbacks, name) |> result.map(signatures.slot_names) == Ok([])
-      case
-        first_order && !foreign_definition(definition, context.package_targets)
-      {
-        True -> Error(Nil)
-        False -> Ok(name)
-      }
-    })
-    |> set.from_list()
-  let graph = local_call_graph(definitions, context)
+  let graph = local_call_graph(definitions, context, evidence)
   topo.scc_order(graph)
   |> list.index_fold(
     LocalCache(
       dict.new(),
       dict.new(),
-      set.new(),
       set.new(),
       fn_alias_types,
       girard_fn_typed,
@@ -4163,12 +4134,6 @@ pub fn build_scc_ids(
         list.fold(component, cache.scc_id, fn(ids, name) {
           dict.insert(ids, name, id)
         })
-      let collapsible = case
-        !list.any(component, fn(name) { set.contains(needs_exact, name) })
-      {
-        True -> set.insert(cache.collapsible, id)
-        False -> cache.collapsible
-      }
       let recursive = case component {
         [_, _, ..] -> set.insert(cache.recursive, id)
         [only] ->
@@ -4186,7 +4151,6 @@ pub fn build_scc_ids(
         scc_id:,
         members: dict.insert(cache.members, id, component),
         recursive:,
-        collapsible:,
         fn_alias_types: cache.fn_alias_types,
         girard_fn_typed: cache.girard_fn_typed,
         callback_slots: cache.callback_slots,
@@ -4199,43 +4163,22 @@ pub fn build_scc_ids(
 // functions its analysis can transitively recurse into. Deriving these from the
 // extractor — the same pass that drives resolution — makes the
 // strongly-connected-component structure match the truncation relation exactly.
-// That agreement matters: a *split* of a real cycle makes `collapsed_scc`
-// re-enter itself across the spurious boundary, never hitting its in-progress
-// cache (an exponential blow-up); a *merge* of unrelated functions
-// over-approximates the collapsed effect. A looser reference scan risks both.
+// That agreement matters: a first-order component is read as one pool of calls
+// (`first_order_component`), so a *merge* of unrelated functions
+// over-approximates each member's effect. A looser reference scan risks that.
 fn local_call_graph(
   definitions: List(Definition(Function)),
   context: ImportContext,
+  evidence: PipeEvidence,
 ) -> dict.Dict(String, Set(String)) {
   let names =
     definitions
     |> list.map(fn(definition) { definition.definition.name })
     |> set.from_list()
   list.fold(definitions, dict.new(), fn(graph, definition) {
-    let edges = recursion_edges(definition.definition, context, names)
+    let edges = recursion_edges(definition.definition, context, names, evidence)
     dict.insert(graph, definition.definition.name, edges)
   })
-}
-
-// The memo key for a local call: the callee name plus the sorted subset of the
-// current `visited` ancestors that share the callee's SCC. Those ancestors are
-// exactly the back-edges cycle-truncation can cut, so two calls with the same
-// key truncate identically and yield the same `(call, effect)` list. A callee
-// on no cycle has no same-SCC ancestors, so its key is always `#(name, [])`.
-fn memo_key(
-  name: String,
-  visited: Set(String),
-  cache: LocalCache,
-) -> #(String, List(String)) {
-  let scc = dict.get(cache.scc_id, name)
-  let ancestors =
-    visited
-    |> set.to_list()
-    |> list.filter(fn(ancestor) {
-      dict.get(cache.scc_id, walked_function(ancestor)) == scc
-    })
-    |> list.sort(string.compare)
-  #(name, ancestors)
 }
 
 // Per-module memo tables, threaded through same-module effect analysis as
@@ -4350,6 +4293,37 @@ fn plain_call(call: ResolvedCall, term: EffectTerm) -> CollectedCall {
   CollectedCall(call:, resolution: plain_resolution(term))
 }
 
+// The widening an application's `[Unknown]` comes from: the one its result
+// names, where the application applied a summary that widened.
+fn widening(term: EffectTerm, result: latent.Form) -> Option(UnknownReason) {
+  case widened_reason(result) {
+    Some(reason) ->
+      case carries_unknown(term) {
+        True -> Some(reason)
+        False -> None
+      }
+    None -> None
+  }
+}
+
+// The widening a result names, where it is a widened summary's.
+fn widened_reason(result: latent.Form) -> Option(UnknownReason) {
+  case result {
+    latent.Unknown(Some(WidenedSummary(..) as reason)) -> Some(reason)
+    latent.Unknown(_)
+    | latent.Free
+    | latent.Never
+    | latent.Pending
+    | latent.Closure(..)
+    | latent.Ref(..)
+    | latent.Alt(_)
+    | latent.Views(..)
+    | latent.Bounded(_)
+    | latent.Var(_)
+    | latent.Applied(..) -> None
+  }
+}
+
 // The term a collected call contributes to its caller's effect.
 fn collected_term(collected: CollectedCall) -> EffectTerm {
   collected.resolution.term
@@ -4459,24 +4433,7 @@ fn states_unknown(term: EffectTerm) -> Bool {
 
 type Memo {
   Memo(
-    // Polymorphic same-module call analyses, keyed by callee + same-SCC
-    // ancestors (see `memo_key`).
-    locals: dict.Dict(#(String, List(String)), List(CollectedCall)),
-    // Collapsible-SCC full-reachability analyses, keyed by SCC id.
-    sccs: dict.Dict(Int, List(CollectedCall)),
-    // The walked bodies of same-module function references' operator lifts,
-    // keyed by name + same-SCC ancestors. Each use abstracts one over the
-    // binders its own call supplies.
-    lifts: dict.Dict(#(String, List(String)), EffectTerm),
-    // Closure analyses, keyed by body position, lifting positions, ambient
-    // operator names, visited ancestors, and which ambient operators are
-    // sentinel-seeded (Fix D) — so a sentinel-flavored analysis never collides
-    // with a real-flavored one.
-    closures: dict.Dict(
-      #(Int, List(Int), List(#(String, Int)), List(String), List(String)),
-      EffectTerm,
-    ),
-    // The targets every entry above was analysed on. Not part of any key —
+    // The targets every entry below was analysed on. Not part of any key —
     // which is why it has to be part of the table: a helper reached from a
     // `@target(erlang)` body and from a `@target(javascript)` one is one name
     // with two answers, and the keys name callees, positions and ancestors
@@ -4495,14 +4452,6 @@ type Memo {
     // A call site whose resolution carries `[Unknown]` is resolved through it
     // too, and takes its answer where that one carries none.
     baseline: Option(BaselineView),
-    // The same-module targets of the captures being resolved, outermost
-    // first: a capture reached again through one of them is a cycle the call
-    // graph does not show, and reads `[Unknown]`.
-    capturing: Set(String),
-    // The collapsible SCCs whose analysis is under way: one reached again
-    // before it is cached is a cycle the call graph does not show, and reads
-    // `[Unknown]` rather than being analysed again.
-    collapsing: Set(Int),
     // What the type at each span can hold, read once per span and part.
     shapes: latent.ShapeMemo,
     // What the winning written line for each callee says about function
@@ -4512,42 +4461,26 @@ type Memo {
     // The same line as what each argument it is handed is charged, read once
     // per callee on the same view.
     declared_lines: dict.Dict(QualifiedName, DeclaredLine),
-    // For each function whose walk is under way or done, the variables of its
-    // parameters its summary is stated over, in the order a call back into it
-    // applies its recursion marker to them.
-    recursion_vars: dict.Dict(String, List(String)),
-    // For each member of a component analysed as one union, the variables of
-    // its parameters that union names, which a call back into it from inside
-    // the component contributes, bound to that call's arguments.
-    collapsed_vars: dict.Dict(String, List(String)),
-    // `member_view` of each member of a component whose union `sccs` holds.
-    member_views: dict.Dict(String, List(CollectedCall)),
     // Every function's and closure's summary read on this memo's targets.
     summaries: flow.Table(CollectedCall),
     // The lookup view this memo's walks read.
     view: flow.View,
+    // The deepest field path each function's body writes, read once.
+    path_depths: dict.Dict(String, Int),
   )
 }
 
 fn new_memo() -> Memo {
   Memo(
-    locals: dict.new(),
-    sccs: dict.new(),
-    lifts: dict.new(),
-    closures: dict.new(),
     targets: option.None,
     catalog_verdicts: dict.new(),
     baseline: option.None,
-    capturing: set.new(),
-    collapsing: set.new(),
     shapes: dict.new(),
     contracts: dict.new(),
     declared_lines: dict.new(),
-    recursion_vars: dict.new(),
-    collapsed_vars: dict.new(),
-    member_views: dict.new(),
     summaries: flow.new_table(),
     view: flow.Active,
+    path_depths: dict.new(),
   )
 }
 
@@ -4573,6 +4506,7 @@ fn module_memo(
   knowledge_base: KnowledgeBase,
   reading: typeinfo.ModuleReading,
   package_targets: types.PackageTargets,
+  registry: SignatureRegistry,
 ) -> Memo {
   // Empty, so filled on no target yet: stated as the package's targets, which
   // a body compiled on all of them is walked on without changing views.
@@ -4585,7 +4519,14 @@ fn module_memo(
     None -> empty
     Some(#(baseline, modules)) -> {
       let ModuleContext(context:, cache:, function_map: _) =
-        module_context(module, module_path, baseline, reading, package_targets)
+        module_context(
+          module,
+          module_path,
+          baseline,
+          reading,
+          package_targets,
+          signatures.without_modules(registry, modules),
+        )
       Memo(
         ..empty,
         baseline: Some(BaselineView(
@@ -4612,37 +4553,29 @@ fn memo_on(memo: Memo, targets: Option(Set(String))) -> Memo {
     ..new_memo(),
     targets: targets,
     shapes: memo.shapes,
-    recursion_vars: memo.recursion_vars,
-    collapsed_vars: memo.collapsed_vars,
     view: memo.view,
+    path_depths: memo.path_depths,
     baseline: option.map(memo.baseline, fn(view) {
       BaselineView(..view, memo: memo_on(view.memo, targets))
     }),
   )
 }
 
-// The same-module functions a function actually calls or references as a
-// value — its call-graph edges. Computed as the **free** variables of the body
-// (those *not* bound by a parameter, `let`, `use`, `fn`, or `case` pattern)
-// intersected with the module's function names. Tracking bindings is essential:
-// a parameter or local that shadows a sibling function's name (`fn apply(func,
-// …)` alongside a `func` function) is a reference to the local, not the
-// function, and must not create a spurious edge — a spurious edge merges
-// unrelated components, and the SCC-collapse memo would then pool their effects.
 // The same-module functions `function`'s analysis recurses into, intersected
 // with the module's function names. Mirrors the three same-module recursion
 // sites in `collect_effects`: unresolved local calls (`resolve_unknown_local`),
 // a let-bound returned operator's same-module producer
 // (`resolve_returned_operator`), and a same-module function reference handed to
-// an operator parameter (`lift_local_function`, reached when the argument is a
-// `LocalRef`). Calls inside nested closures are already flattened into the
+// an operator parameter (read through its summary, reached when the argument
+// is a `LocalRef`). Calls inside nested closures are already flattened into the
 // extractor's result, so they are covered too.
 fn recursion_edges(
   function: Function,
   context: ImportContext,
   names: Set(String),
+  evidence: PipeEvidence,
 ) -> Set(String) {
-  let result = extract.extract_function_calls(function, context)
+  let result = function_calls(function, context, evidence)
   let local =
     list.filter_map(result.local, fn(call) {
       case call.scope {
@@ -4738,7 +4671,7 @@ fn value_references_at(
       #(list.flatten([from_target, from_fixed, from_captures]), seen)
     }
     types.Closure(captures:, body:, ..) -> {
-      let site = #(closure_body_start(body), -1)
+      let site = #(extract.closure_site(body), -1)
       case site.0 < 0, set.contains(seen, site) {
         False, True -> #([], seen)
         True, _ -> captured(captures, seen)
@@ -5173,6 +5106,7 @@ pub fn check_field_sites(
       knowledge_base,
       reading,
       package_targets,
+      registry,
     )
   let module_functions = set.from_list(dict.keys(function_map))
   let #(report, _memo) =
@@ -5186,6 +5120,7 @@ pub fn check_field_sites(
           knowledge_base,
           reading,
           package_targets,
+          registry,
         ),
       ),
       fn(state: #(FieldSiteReport, Memo), definition) {
@@ -5206,7 +5141,13 @@ pub fn check_field_sites(
         let read = fn(knowledge_base: KnowledgeBase) {
           let context = body_imports(context, knowledge_base)
           let sites =
-            wired_fields(definition.definition, module_path, checks, context)
+            wired_fields(
+              definition.definition,
+              module_path,
+              checks,
+              context,
+              PipeEvidence(reading:, registry:, function_map:),
+            )
           #(knowledge_base, context, sites)
         }
         // A body built on several targets is weighed on each alone wherever one
@@ -5281,8 +5222,9 @@ fn wired_fields(
   module_path: String,
   checks: List(FieldCheck),
   context: ImportContext,
+  evidence: PipeEvidence,
 ) -> List(WiredField) {
-  let extracted = extract.extract_function_calls(function, context)
+  let extracted = function_calls(function, context, evidence)
   list.append(
     constructed_fields(extracted, function.name, checks, context),
     template_fields(extracted, function.name, checks, context, module_path),
@@ -6341,6 +6283,33 @@ type Frame {
   )
 }
 
+// The definition a walked body belongs to: the function itself, or the one
+// whose source holds the closure lifted from it. A body no definition of the
+// module holds is its own, with no attributes.
+fn owning_definition(
+  function: Function,
+  function_map: dict.Dict(String, Definition(Function)),
+  frame: Frame,
+) -> Definition(Function) {
+  let found = case frame {
+    FunctionFrame ->
+      dict.get(function_map, function.name)
+      |> result.try(fn(definition) {
+        case definition.definition.location == function.location {
+          True -> Ok(definition)
+          False -> Error(Nil)
+        }
+      })
+    ClosureFrame(site:, ..) ->
+      dict.values(function_map)
+      |> list.find(fn(definition) {
+        definition.definition.location.start <= site
+        && site <= definition.definition.location.end
+      })
+  }
+  result.unwrap(found, glance.Definition([], function))
+}
+
 fn frame_ambient(frame: Frame) -> OperatorShapes {
   case frame {
     FunctionFrame -> dict.new()
@@ -6480,10 +6449,12 @@ fn collect_effects(
   case
     unresolved
     && same_bound_arguments(
+      function,
       function_map,
-      context,
+      view.context,
       knowledge_base,
       registry,
+      reading,
       view.modules,
     ),
     effects.structural_baseline_view(knowledge_base)
@@ -6512,36 +6483,215 @@ fn collect_effects(
   }
 }
 
-// Whether every call the module's functions make binds each bound of its
-// callee's line to the same argument under the signatures this run read as
-// under the baseline's, which lacks the newly loaded `modules`. Where a bound
-// picks another argument there, the baseline reads another parameter, and its
-// answer is no evidence about this one.
-fn same_bound_arguments(
-  function_map: dict.Dict(String, Definition(Function)),
+// What a body's compound pipes are read by: girard's types, the run's written
+// signatures, and the module's own definitions.
+pub type PipeEvidence {
+  PipeEvidence(
+    reading: typeinfo.ModuleReading,
+    registry: SignatureRegistry,
+    function_map: dict.Dict(String, Definition(Function)),
+  )
+}
+
+// A function's calls, each compound pipe read as `evidence` settles it: what
+// every reader of a body's calls and their arguments reads.
+fn function_calls(
+  function: Function,
   context: ImportContext,
+  evidence: PipeEvidence,
+) -> extract.ExtractResult {
+  extract.extract_function_calls(function, context)
+  |> settled_pipes(evidence, context)
+}
+
+// An extraction with each compound pipe read as the compiler reads it where
+// the function its callee evaluates to takes one argument more than the call
+// writes: the piped value first and the written arguments after it, and the
+// call's result not applied again.
+fn settled_pipes(
+  result: extract.ExtractResult,
+  evidence: PipeEvidence,
+  context: ImportContext,
+) -> extract.ExtractResult {
+  use result, piped <- list.fold(result.piped_calls, result)
+  case
+    piped_arity(piped, result.direct_ops, evidence, context)
+    == Some(piped.written + 1)
+  {
+    False -> result
+    True -> {
+      let #(before, after) =
+        list.split_while(result.unknown_apps, fn(span) { span != piped.span })
+      extract.ExtractResult(
+        ..result,
+        call_args: dict.insert(
+          result.call_args,
+          #(piped.span.start, piped.span.end),
+          piped.inserted,
+        ),
+        unknown_apps: list.append(before, list.drop(after, 1)),
+      )
+    }
+  }
+}
+
+// How many parameters the function a compound pipe's callee evaluates to
+// takes: what every target's type for the callee says, else what the callee
+// itself writes — an inline closure's parameters, the module function it
+// names, the signature of the imported function it names, or its producer's
+// return type; `None` where neither says, where the two disagree, or where the
+// targets' types do.
+pub fn piped_arity(
+  piped: extract.PipedCall,
+  direct_ops: List(types.DirectOperatorCall),
+  evidence: PipeEvidence,
+  context: ImportContext,
+) -> Option(Int) {
+  let PipeEvidence(reading:, registry:, function_map:) = evidence
+  let written = case piped.function {
+    extract.PipedClosure(arity:) -> Some(arity)
+    extract.PipedFunction(name:) ->
+      dict.get(function_map, name)
+      |> option.from_result
+      |> option.map(fn(definition) {
+        list.length(definition.definition.parameters)
+      })
+    extract.PipedImport(name:) ->
+      signatures.lookup(registry, name) |> option.map(list.length)
+    extract.PipedOther ->
+      list.find(direct_ops, fn(op) {
+        op.span == piped.span && op.function == piped.callee
+      })
+      |> option.from_result
+      |> option.then(fn(op) {
+        signatures.lookup_returned_arity(
+          registry,
+          producer_key(op.callee, context),
+        )
+      })
+  }
+  agreed_arity(typed_arity(reading, piped.callee), written)
+}
+
+// Whether each bound of every statement a callee admits, its cost line's and
+// its `where returns` clause's, picks the same argument under the signatures
+// this run read as under the baseline's, which lacks the newly loaded
+// `modules`, at every call site the baseline's walk of `function` reaches: its
+// own and those of the module functions it calls or names, transitively.
+// Where a bound picks another argument, the baseline reads another parameter,
+// and its answer is no evidence about this one.
+fn same_bound_arguments(
+  function: Function,
+  function_map: dict.Dict(String, Definition(Function)),
+  baseline_context: ImportContext,
   knowledge_base: KnowledgeBase,
   registry: SignatureRegistry,
+  reading: typeinfo.ModuleReading,
   modules: Set(String),
 ) -> Bool {
   let baseline = signatures.without_modules(registry, modules)
-  let span_of = option.map(_, fn(arg: types.CallArgument) { arg.span })
-  dict.values(function_map)
-  |> list.all(fn(definition) {
-    let found = extract.extract_function_calls(definition.definition, context)
-    list.all(found.resolved, fn(call) {
-      let args =
-        dict.get(found.call_args, #(call.span.start, call.span.end))
-        |> result.unwrap([])
-      let active = signatures.lookup(registry, call.name)
-      let other = signatures.lookup(baseline, call.name)
-      effects.lookup_param_bounds(knowledge_base, call.name)
-      |> list.all(fn(bound) {
-        span_of(match_argument(active, bound.name, args).1)
-        == span_of(match_argument(other, bound.name, args).1)
+  let evidence = PipeEvidence(reading:, registry: baseline, function_map:)
+  let active = PipeEvidence(..evidence, registry:)
+  reached_functions(function, function_map, baseline_context, evidence)
+  |> list.all(fn(reached) {
+    let found = extract.extract_function_calls(reached, baseline_context)
+    let settled = settled_pipes(found, evidence, baseline_context)
+    use <- bool.guard(
+      when: settled_pipes(found, active, baseline_context).call_args
+        != settled.call_args,
+      return: False,
+    )
+    bound_sites(settled)
+    |> list.all(fn(site) {
+      let #(callee, args) = site
+      let active = signatures.lookup(registry, callee)
+      let other = signatures.lookup(baseline, callee)
+      active == other
+      || list.all(admitted_bound_names(knowledge_base, callee), fn(bound) {
+        option.map(match_argument(active, bound, args).1, fn(arg) { arg.span })
+        == option.map(match_argument(other, bound, args).1, fn(arg) { arg.span })
       })
     })
   })
+}
+
+// Each call site's callee and arguments: a resolved call's, and a returned
+// function's producer's.
+fn bound_sites(
+  found: extract.ExtractResult,
+) -> List(#(QualifiedName, List(types.CallArgument))) {
+  list.append(
+    list.map(found.resolved, fn(call) {
+      #(call.name, call_args_for(found.call_args, call.span))
+    }),
+    list.map(found.direct_ops, fn(op) { #(op.callee, op.producer_args) }),
+  )
+}
+
+// The names every statement `name` admits binds at a call: its cost line's
+// bounds, and its `where returns` clause's, the scoping bounds with each free
+// variable they leave a parameter of its own.
+fn admitted_bound_names(
+  knowledge_base: KnowledgeBase,
+  name: QualifiedName,
+) -> List(String) {
+  let cost = effects.lookup_param_bounds(knowledge_base, name)
+  let returns = case effects.lookup_returned_operator(knowledge_base, name) {
+    Ok(effects.ReturnedOperator(operator:, summary:, ..)) -> {
+      let scoping = case summary {
+        effects.Closed(bounds:) | effects.Declared(bounds:) -> bounds
+        effects.Fresh -> cost
+      }
+      let introduced = effects.bound_payload_variables(scoping)
+      effect_term.free_vars(operator)
+      |> set.filter(fn(var) {
+        !is_field_path_var(var) && !set.contains(introduced, var)
+      })
+      |> set.to_list
+      |> list.append(list.map(scoping, fn(bound) { bound.name }), _)
+    }
+    Error(Nil) -> []
+  }
+  list.map(cost, fn(bound) { bound.name })
+  |> list.append(returns)
+  |> list.unique
+}
+
+// `function` and the module functions its walk calls or names, transitively.
+fn reached_functions(
+  function: Function,
+  function_map: dict.Dict(String, Definition(Function)),
+  context: ImportContext,
+  evidence: PipeEvidence,
+) -> List(Function) {
+  let names = set.from_list(dict.keys(function_map))
+  let edges = fn(function) {
+    recursion_edges(function, context, names, evidence) |> set.to_list
+  }
+  let seen = set.from_list([function.name])
+  let #(_, reached) =
+    reach_from(edges(function), function_map, edges, #(seen, []))
+  [function, ..list.reverse(reached)]
+}
+
+fn reach_from(
+  pending: List(String),
+  function_map: dict.Dict(String, Definition(Function)),
+  edges: fn(Function) -> List(String),
+  state: #(Set(String), List(Function)),
+) -> #(Set(String), List(Function)) {
+  use state, name <- list.fold(pending, state)
+  let #(seen, reached) = state
+  case set.contains(seen, name), dict.get(function_map, name) {
+    False, Ok(definition) ->
+      reach_from(
+        edges(definition.definition),
+        function_map,
+        edges,
+        #(set.insert(seen, name), [definition.definition, ..reached]),
+      )
+    True, _ | False, Error(Nil) -> #(set.insert(seen, name), reached)
+  }
 }
 
 // `with_view` applied to the memo's baseline view, where it holds one of the
@@ -6646,17 +6796,19 @@ fn collect_view_effects(
   // scope from an *enclosing* producer, so a call to one becomes a curried
   // operator application rather than `[Unknown]`.
   frame: Frame,
-  // Memoized same-module body analyses, keyed by function name. Lets the local-
-  // call path resolve a cacheable callee in O(1) instead of re-walking its body.
+  // The module's call-graph components, type aliases and callback slots; the
+  // summaries themselves live in `memo`.
   cache: LocalCache,
   // Threaded memo state, extended as memoizable sub-analyses are computed.
   memo: Memo,
 ) -> #(List(CollectedCall), Memo) {
   let context = body_imports(context, knowledge_base)
+  let evidence = PipeEvidence(reading:, registry:, function_map:)
   let result = case frame {
-    FunctionFrame -> extract.extract_function_calls(function, context)
+    FunctionFrame -> function_calls(function, context, evidence)
     ClosureFrame(params:, captures:, ..) ->
       extract.extract_closure_calls(params, captures, function.body, context)
+      |> settled_pipes(evidence, context)
   }
   let lexicon = frame_lexicon(function, frame)
   let caller_field_bindings = field_bound_bindings(param_bounds)
@@ -6667,44 +6819,38 @@ fn collect_view_effects(
       frame_ambient(frame),
       signatures.operator_param_shapes(function, cache.fn_alias_types),
     )
-  let lift_operator_arg =
-    build_lift_operator_arg(
-      context,
-      function_map,
-      knowledge_base,
-      visited,
-      registry,
-      reading,
-      operator_params,
-      lexicon.binders,
-      set.new(),
-      cache,
+  let values =
+    ValueScope(
+      function_map:,
+      context:,
+      knowledge_base:,
+      registry:,
+      reading:,
+      cache:,
+      bounds: param_bounds,
+      lexicon:,
+      operators: operator_params,
+      visited:,
+      deeps: set.new(),
     )
   // What calling code graded does not see charges for the arguments it is
   // handed: a caller's own parameter, or a name nothing resolves.
   let unseen_callee_charge = fn(args, memo) {
-    deep_charges(
-      args,
-      latent_resolver(
-        context,
-        function_map,
-        knowledge_base,
-        registry,
-        reading,
-        param_bounds,
-        lexicon,
-        lift_operator_arg,
-      ),
-      memo,
-    )
+    deep_charges(args, latent_resolver(values), memo)
   }
 
   // A field call whose receiver's name shadows an imported module is two
   // readings until the receiver's type decides between them. Split before the
   // resolved fold, so a call that reads as the module is folded here like any
   // other qualified call rather than appended to a list already consumed.
+  let owner = case
+    list.any(result.field, fn(call) { option.is_some(call.shadowed_module) })
+  {
+    True -> owning_definition(function, function_map, frame)
+    False -> glance.Definition([], function)
+  }
   let ShadowedSplit(module_reads:, field_reads:, undecided:) =
-    split_shadowed_field_calls(result.field, reading, function)
+    split_shadowed_field_calls(result.field, reading, owner)
   let resolved_calls = list.append(result.resolved, module_reads)
   // A call neither reading is established for. Charged here rather than through
   // the field resolver, which would answer with the value the receiver was
@@ -6747,17 +6893,8 @@ fn collect_view_effects(
           looked_up.term,
           looked_up.fallback,
           result.call_args,
-          function_map,
-          context,
-          knowledge_base,
-          visited,
-          param_bounds,
-          lexicon,
           caller_field_bindings,
-          registry,
-          reading,
-          cache,
-          lift_operator_arg,
+          values,
           memo,
         )
       let resolution =
@@ -6799,16 +6936,13 @@ fn collect_view_effects(
           {
             Error(Nil) -> #(bound.effects, memo)
             Ok(shape) ->
-              curried_operator_application(
+              applied_operator(
                 bound.effects,
                 shape,
-                result.call_args,
-                local_call.span,
-                knowledge_base,
-                param_bounds,
-                lexicon,
-                registry,
-                lift_operator_arg,
+                callback_at(
+                  values,
+                  call_args_for(result.call_args, local_call.span),
+                ),
                 memo,
               )
           }
@@ -6845,17 +6979,8 @@ fn collect_view_effects(
             recursive,
             local_call,
             result.call_args,
-            function_map,
-            context,
-            knowledge_base,
-            visited,
-            param_bounds,
-            lexicon,
             caller_field_bindings,
-            registry,
-            reading,
-            cache,
-            lift_operator_arg,
+            values,
             memo,
           )
           |> charge_unseen_local(
@@ -6875,22 +7000,7 @@ fn collect_view_effects(
       let synthetic_call =
         sentinel_call(field_call_kind(field_call), field_call.span)
       let #(resolution, memo) =
-        resolve_field_call(
-          field_call,
-          function,
-          context,
-          knowledge_base,
-          function_map,
-          visited,
-          reading,
-          result.call_args,
-          param_bounds,
-          lexicon,
-          registry,
-          cache,
-          lift_operator_arg,
-          memo,
-        )
+        resolve_field_call(field_call, function, result.call_args, values, memo)
       // A field's function is code graded does not see run its arguments.
       let #(charges, memo) =
         unseen_callee_charge(
@@ -6903,64 +7013,52 @@ fn collect_view_effects(
       ])
     })
 
-  // Direct applications of a let-bound returned operator: `let h = pick(); h(cb)`.
-  // Resolve the producer's returned operator, then apply it to this call's own
-  // arguments (curried over the operator's binders). Untraceable producers
-  // resolve to [Unknown], exactly as the previous local-call path did.
+  // Direct applications of a returned function: `let h = pick(); h(cb)`, and
+  // `pick()(cb)`. What the producer returns is applied to this call's own
+  // arguments. A producer nothing resolves leaves the application unknown;
+  // the kind names the producer, so the reason says what failed about it.
   let #(memo, direct_op_effects) =
     list.map_fold(result.direct_ops, memo, fn(memo, op) {
       let synthetic_call =
         sentinel_call(ReturnedOperatorCall(op.callee), op.span)
-      let #(resolved_op, memo) =
-        resolve_returned_operator(
-          op.callee,
-          op.producer_args,
-          context,
-          function_map,
-          knowledge_base,
-          visited,
-          registry,
-          reading,
-          param_bounds,
-          lexicon,
-          cache,
+      let #(producer, memo) =
+        value_form(
+          values,
+          types.ReturnedOperator(op.callee, op.producer_args),
+          op.function,
           memo,
         )
-      // A producer nothing resolves leaves the applied operator unknown; the
-      // kind names the producer, so the reason says what failed about it. A
-      // producer that resolved from a serialized summary names the spec that
-      // holds it.
-      let #(reason, origin) = case resolved_op {
-        Ok(#(_, origin)) -> #(None, origin)
-        Error(Nil) -> #(
+      let #(effect, reason, origin, memo) = case producer {
+        latent.Unknown(Some(WidenedSummary(..) as reason)) -> #(
+          effect_term.unknown(),
+          Some(reason),
+          None,
+          memo,
+        )
+        latent.Unknown(_) | latent.Views(callable: None, ..) -> #(
+          effect_term.unknown(),
           Some(unresolved_producer_reason(
             knowledge_base,
             producer_key(op.callee, context),
           )),
           None,
+          memo,
         )
-      }
-      let #(effect, memo) = case resolved_op {
-        Ok(#(operator, _)) -> {
-          // The returned operator's outer arguments have no tracked type here, so
-          // their own callback positions are unknown — lift each over nothing.
-          let shape =
-            positions_up_to(operator_spine_arity(operator))
-            |> list.map(fn(p) { #(p, []) })
-          curried_operator_application(
-            operator,
-            shape,
-            result.call_args,
-            op.span,
-            knowledge_base,
-            param_bounds,
-            lexicon,
-            registry,
-            lift_operator_arg,
-            memo,
-          )
+        _ -> {
+          let #(args, memo) =
+            argument_forms(
+              values,
+              call_args_for(result.call_args, op.span),
+              memo,
+            )
+          let #(effect, result, memo) =
+            latent.apply(producer, args, value_host(values), memo)
+          let origin = case producer {
+            latent.Views(origin:, ..) -> origin
+            _ -> None
+          }
+          #(effect, widening(effect, result), origin, memo)
         }
-        Error(Nil) -> #(effect_term.unknown(), memo)
       }
       #(
         memo,
@@ -6979,42 +7077,26 @@ fn collect_view_effects(
   // An inline closure applied to arguments — a pipe target (`x |> fn(f) { f()
   // }`, one argument), an immediately-invoked closure (`fn(a, cb) { cb() }(1,
   // io.println)`, several), or the closure option of a `case` of functions
-  // called in place. Lift the closure over the parameter positions the call
-  // supplies arguments for, then apply every argument, so each argument's
-  // effect reaches the matching parameter.
+  // called in place: its summary applied to the call's arguments.
   let #(memo, direct_pipe_effects) =
     list.map_fold(result.direct_pipe_ops, memo, fn(memo, op) {
       let synthetic_call = sentinel_call(InlineFunctionCall, op.span)
-      let positions =
-        call_args_for(result.call_args, op.span)
-        |> list.map(fn(a) { a.position })
-        |> list.sort(int.compare)
-      let closure = types.Closure(op.params, op.captures, op.body)
-      let #(operator, memo) =
-        operator_term_for_argument(
-          closure,
-          positions,
-          knowledge_base,
-          param_bounds,
-          lexicon,
-          registry,
-          lift_operator_arg,
-          memo,
-        )
-      let #(effect, memo) =
-        curried_operator_application(
-          operator,
-          list.map(positions, fn(p) { #(p, []) }),
-          result.call_args,
-          op.span,
-          knowledge_base,
-          param_bounds,
-          lexicon,
-          registry,
-          lift_operator_arg,
-          memo,
-        )
-      #(memo, plain_call(synthetic_call, effect))
+      let #(closure, memo) =
+        closure_form(values, op.params, op.captures, op.body, memo)
+      let #(args, memo) =
+        argument_forms(values, call_args_for(result.call_args, op.span), memo)
+      let #(effect, result, memo) =
+        latent.apply(closure, args, value_host(values), memo)
+      #(
+        memo,
+        CollectedCall(
+          call: synthetic_call,
+          resolution: Resolution(
+            ..plain_resolution(effect),
+            reason: widening(effect, result),
+          ),
+        ),
+      )
     })
 
   // Applications of an opaque computed function value (`funcs.0(x)`): the callee
@@ -7034,46 +7116,28 @@ fn collect_view_effects(
     })
 
   // Direct applications of a let-bound closure, or of the closure option of a
-  // let-bound `case` of functions: `let h = fn(x) { ... }; h(a)`. The closure
-  // body is already walked at its `let` binding site with the lexical
-  // environment in scope, so its first-order effect — including any captured
-  // callable (`let suffix = string.append; let h = fn(x) { suffix(x) }`) — is
-  // already counted there. The only effect that
-  // walk drops is the closure's own parameters, bound as opaque callbacks. So
-  // lift the closure to an operator over all its parameters and add just the
-  // effect flowing through the parameters it actually invokes: each argument at
-  // a position whose parameter is still free in the operator body. Re-deriving
-  // the whole body here instead would re-introduce a spurious `[Unknown]` for
-  // captured names (which resolve only under the binding-site environment).
+  // let-bound `case` of functions: `let h = fn(x) { ... }; h(a)`. The closure's
+  // body is walked where it is bound, so the call adds what flows through the
+  // parameters its body calls: each argument at such a parameter's position.
   let #(memo, direct_closure_effects) =
     list.map_fold(result.direct_closure_ops, memo, fn(memo, op) {
       let synthetic_call = sentinel_call(LetBoundValueCall, op.span)
-      let positions = positions_up_to(list.length(op.params))
-      let closure = types.Closure(op.params, op.captures, op.body)
-      let #(operator, memo) =
-        operator_term_for_argument(
-          closure,
-          positions,
-          knowledge_base,
-          param_bounds,
-          lexicon,
-          registry,
-          lift_operator_arg,
-          memo,
-        )
-      let #(effect, memo) =
+      let #(closure, memo) =
+        closure_form(values, op.params, op.captures, op.body, memo)
+      let #(effect, reason, memo) =
         invoked_parameter_effect(
-          operator,
-          result.call_args,
-          op.span,
-          knowledge_base,
-          param_bounds,
-          lexicon,
-          registry,
-          lift_operator_arg,
+          values,
+          closure,
+          call_args_for(result.call_args, op.span),
           memo,
         )
-      #(memo, plain_call(synthetic_call, effect))
+      #(
+        memo,
+        CollectedCall(
+          call: synthetic_call,
+          resolution: Resolution(..plain_resolution(effect), reason:),
+        ),
+      )
     })
 
   #(
@@ -7090,161 +7154,6 @@ fn collect_view_effects(
     ]),
     memo,
   )
-}
-
-// The effect of the callback an operator parameter is applied to. The callback
-// isn't assumed to be first: `callback_position` is the operator parameter's
-// own callback argument index (from its type signature, see
-// `signatures.operator_param_shapes`), so `action(config, cb)` resolves
-// `cb` and not `config`. Pipe-adjusted call positions already align with the
-// operator's logical argument positions (the piped receiver takes position 0),
-// so the index applies directly. A missing argument at a callback position means
-// the operator is under-applied (a partial application whose deferred effect we
-// can't resolve here), so it collapses to `[Unknown]` rather than `pure()` — the
-// effect must never be silently dropped.
-fn operator_argument_effect(
-  call_args: dict.Dict(#(Int, Int), List(types.CallArgument)),
-  span: Span,
-  callback_position: Int,
-  nested_positions: List(Int),
-  knowledge_base: KnowledgeBase,
-  caller_param_bounds: List(ParamBound),
-  lexicon: Lexicon,
-  registry: SignatureRegistry,
-  lift_operator_arg: fn(types.ArgumentValue, List(Int), Memo) ->
-    #(Result(EffectTerm, Nil), Memo),
-  memo: Memo,
-) -> #(EffectTerm, Memo) {
-  case
-    list.find(call_args_for(call_args, span), fn(a) {
-      a.position == callback_position
-    })
-  {
-    // A closure, branch, or returned operator passed as the callback must be
-    // *lifted* (its body analysed / producer resolved), as at a direct operator
-    // call — `resolve_argument_effects` would collapse it to [Unknown]. It is
-    // lifted over `nested_positions` — the callback's own function parameters,
-    // taken from the operator parameter's type — so a value-parameter callback
-    // (`fn(message) { … }`, no nested positions) reduces to its ground effect
-    // while a higher-order callback (`fn(_next) { … }`) keeps a binder that
-    // β-reduces when the operator applies it.
-    Ok(arg) ->
-      case arg.value {
-        types.Closure(..)
-        | types.Choice(..)
-        | types.ReturnedOperator(..)
-        | types.CallResult(..) ->
-          operator_term_for_argument(
-            arg.value,
-            nested_positions,
-            knowledge_base,
-            caller_param_bounds,
-            lexicon,
-            registry,
-            lift_operator_arg,
-            memo,
-          )
-        _ -> #(
-          resolve_argument_effects(
-            arg.value,
-            knowledge_base,
-            caller_param_bounds,
-            lexicon,
-          ),
-          memo,
-        )
-      }
-    Error(Nil) -> #(effect_term.unknown(), memo)
-  }
-}
-
-// Build a call to a second-order parameter as a *curried* effect-operator
-// application over all its callback arguments, in order: `action(cb1, cb2)` ⟹
-// `((action e1) e2)`. Left-nesting matches the binder order of the lifted
-// operator, so each callback beta-reduces against the right binder once the
-// operator is bound at a call site. `shape` is the operator's callbacks: each
-// `#(callback position, that callback's own callback positions)`.
-fn curried_operator_application(
-  operator: EffectTerm,
-  shape: List(#(Int, List(Int))),
-  call_args: dict.Dict(#(Int, Int), List(types.CallArgument)),
-  span: Span,
-  knowledge_base: KnowledgeBase,
-  caller_param_bounds: List(ParamBound),
-  lexicon: Lexicon,
-  registry: SignatureRegistry,
-  lift_operator_arg: fn(types.ArgumentValue, List(Int), Memo) ->
-    #(Result(EffectTerm, Nil), Memo),
-  memo: Memo,
-) -> #(EffectTerm, Memo) {
-  list.fold(shape, #(operator, memo), fn(acc, entry) {
-    let #(term, memo) = acc
-    let #(position, nested_positions) = entry
-    let #(arg_effect, memo) =
-      operator_argument_effect(
-        call_args,
-        span,
-        position,
-        nested_positions,
-        knowledge_base,
-        caller_param_bounds,
-        lexicon,
-        registry,
-        lift_operator_arg,
-        memo,
-      )
-    #(types.TApp(term, arg_effect), memo)
-  })
-}
-
-// The effect a directly-applied closure adds beyond its binding-site walk: the
-// effect of each argument whose parameter the closure actually invokes. The
-// lifted `operator` is `λp0. … λpn-1. body`; a parameter that is invoked stays
-// free in `body`, so peel the binders and, for each one free in the body, union
-// the argument at that position (`operator_argument_effect` resolves the
-// callback's effect, recurring through second-order callbacks). The body's own
-// first-order effect is deliberately ignored — it is counted at the `let` site.
-fn invoked_parameter_effect(
-  operator: EffectTerm,
-  call_args: dict.Dict(#(Int, Int), List(types.CallArgument)),
-  span: Span,
-  knowledge_base: KnowledgeBase,
-  caller_param_bounds: List(ParamBound),
-  lexicon: Lexicon,
-  registry: SignatureRegistry,
-  lift_operator_arg: fn(types.ArgumentValue, List(Int), Memo) ->
-    #(Result(EffectTerm, Nil), Memo),
-  memo: Memo,
-) -> #(EffectTerm, Memo) {
-  let #(binders, body) = peel_abstractions(operator, [])
-  let free = effect_term.free_vars(body)
-  let #(effect, memo) =
-    binders
-    |> list.index_fold(#(effect_term.pure(), memo), fn(acc, binder, position) {
-      let #(term, memo) = acc
-      case set.contains(free, binder) {
-        // The argument's own callback shape isn't tracked at a direct call, so
-        // lift it over no nested positions ([]).
-        True -> {
-          let #(arg_effect, memo) =
-            operator_argument_effect(
-              call_args,
-              span,
-              position,
-              [],
-              knowledge_base,
-              caller_param_bounds,
-              lexicon,
-              registry,
-              lift_operator_arg,
-              memo,
-            )
-          #(TUnion([term, arg_effect]), memo)
-        }
-        False -> #(term, memo)
-      }
-    })
-  #(effect_term.normalize(effect), memo)
 }
 
 // Peel a `TAbs` spine, returning its binder names in order plus the innermost
@@ -7270,73 +7179,6 @@ fn positions_loop(i: Int, acc: List(Int)) -> List(Int) {
   positions_loop(i - 1, [i, ..acc])
 }
 
-// The effect of an argument bound to a *first-order* fn-typed parameter. A
-// closure's effect is the effect of *calling* it — its body — recovered by
-// lifting and discharging the (value) parameters, rather than collapsing to
-// [Unknown]. Covers a `use` callback (`use r <- with_thing()`) and any inline
-// closure passed to a first-order higher-order function. Anything else takes
-// its flat effect.
-fn first_order_arg_effect(
-  arg: types.CallArgument,
-  knowledge_base: KnowledgeBase,
-  caller_param_bounds: List(ParamBound),
-  lexicon: Lexicon,
-  lift_operator_arg: fn(types.ArgumentValue, List(Int), Memo) ->
-    #(Result(EffectTerm, Nil), Memo),
-  memo: Memo,
-) -> #(EffectTerm, Memo) {
-  // A forwarded parameter resolves through its bound, never by lifting a
-  // same-module function it shadows: only a reference no binding covered names
-  // the module's own function.
-  case arg.value {
-    // A closure or a same-module named function both lift to an operator (the
-    // function reference via `lift_local_function`), whose discharge is the
-    // effect of calling it.
-    types.Closure(_, _, _)
-    | types.Capture(..)
-    | types.LocalRef(scope: types.ModuleDefinition, ..) -> {
-      let #(lifted, memo) = lift_operator_arg(arg.value, [], memo)
-      case lifted {
-        Ok(operator) -> #(discharge_operator(operator), memo)
-        Error(Nil) -> #(
-          resolve_argument_effects(
-            arg.value,
-            knowledge_base,
-            caller_param_bounds,
-            lexicon,
-          ),
-          memo,
-        )
-      }
-    }
-    _ -> #(
-      resolve_argument_effects(
-        arg.value,
-        knowledge_base,
-        caller_param_bounds,
-        lexicon,
-      ),
-      memo,
-    )
-  }
-}
-
-// A pure operator that absorbs `positions`-many callback arguments and reduces
-// to `pure`. The contribution of an operator reference whose own effects are
-// already accounted for elsewhere — a recursive self-reference, captured by the
-// outer frame analysing it. Empty `positions` yields a ground `pure`.
-fn pure_operator(positions: List(Int)) -> EffectTerm {
-  absorbing_operator(positions, effect_term.pure())
-}
-
-// An operator that absorbs `positions`-many callback arguments and reduces to
-// `body`.
-fn absorbing_operator(positions: List(Int), body: EffectTerm) -> EffectTerm {
-  list.fold(positions, body, fn(body, position) {
-    types.TAbs("_rec" <> int.to_string(position), body)
-  })
-}
-
 // Recover a first-order closure's body effect from its lifted operator by
 // discharging each value parameter to `pure` (`λr. body ↦ body`). Used when a
 // closure is bound to a first-order fn-typed parameter — the effect of calling
@@ -7352,21 +7194,6 @@ fn discharge_operator(operator: EffectTerm) -> EffectTerm {
         )),
       )
     other -> other
-  }
-}
-
-// The number of leading operator binders a (resolved) returned operator takes
-// — its arity, so a direct application `h(cb1, cb2)` can be curried over the
-// right number of callback positions. A union of operators shares one arity;
-// take the max so a partial member can't shorten the spine.
-fn operator_spine_arity(term: EffectTerm) -> Int {
-  case term {
-    types.TAbs(_, body) -> 1 + operator_spine_arity(body)
-    types.TUnion(members) ->
-      list.fold(members, 0, fn(max, member) {
-        int.max(max, operator_spine_arity(member))
-      })
-    _ -> 0
   }
 }
 
@@ -7397,21 +7224,11 @@ fn substitute_local_call_effects(
   recursive: List(CollectedCall),
   local_call: LocalCall,
   call_args: dict.Dict(#(Int, Int), List(types.CallArgument)),
-  function_map: dict.Dict(String, Definition(Function)),
-  context: ImportContext,
-  knowledge_base: KnowledgeBase,
-  visited: Set(String),
-  caller_param_bounds: List(ParamBound),
-  lexicon: Lexicon,
   caller_field_bindings: dict.Dict(String, EffectTerm),
-  registry: SignatureRegistry,
-  reading: typeinfo.ModuleReading,
-  cache: LocalCache,
-  lift_operator_arg: fn(types.ArgumentValue, List(Int), Memo) ->
-    #(Result(EffectTerm, Nil), Memo),
+  values: ValueScope,
   memo: Memo,
 ) -> #(List(CollectedCall), Memo) {
-  case dict.get(function_map, local_call.function) {
+  case dict.get(values.function_map, local_call.function) {
     Error(Nil) -> #(recursive, memo)
     Ok(local_definition) -> {
       // A sibling a declaration answers for was collected as the knowledge
@@ -7428,12 +7245,12 @@ fn substitute_local_call_effects(
       let #(declares, memo) =
         declares_for_callers(
           local_definition,
-          context,
-          function_map,
-          knowledge_base,
-          registry,
-          reading,
-          cache,
+          values.context,
+          values.function_map,
+          values.knowledge_base,
+          values.registry,
+          values.reading,
+          values.cache,
           memo,
         )
       use <- bool.lazy_guard(when: declares, return: fn() {
@@ -7445,17 +7262,8 @@ fn substitute_local_call_effects(
                 one.resolution.term,
                 one.resolution.fallback,
                 call_args,
-                function_map,
-                context,
-                knowledge_base,
-                visited,
-                caller_param_bounds,
-                lexicon,
                 caller_field_bindings,
-                registry,
-                reading,
-                cache,
-                lift_operator_arg,
+                values,
                 memo,
               )
             let resolution =
@@ -7468,87 +7276,112 @@ fn substitute_local_call_effects(
           })
         #(list.flatten(calls), memo)
       })
+      let call_back = fn(one: CollectedCall) {
+        one.call
+        == types.ResolvedCall(
+          name: QualifiedName(
+            module: values.context.module_path,
+            function: local_call.function,
+          ),
+          span: local_call.span,
+        )
+        && states_unknown(collected_term(one))
+      }
       let any_polymorphic =
-        list.any(recursive, fn(one) { has_vars(collected_term(one)) })
+        list.any(recursive, fn(one) {
+          has_vars(collected_term(one)) || call_back(one)
+        })
       use <- bool.guard(when: !any_polymorphic, return: #(recursive, memo))
-      let bounds = local_polymorphic_bounds(local_definition, cache)
+      let bounds = local_polymorphic_bounds(local_definition, values.cache)
       let args = call_args_for(call_args, local_call.span)
       let callee_name =
         QualifiedName(module: local_sentinel, function: local_call.function)
-      // The synthetic local module isn't in `registry`, so build a
-      // single-entry registry from this local function's glance AST so
+      // The synthetic local module isn't in `values.registry`, so build a
+      // single-entry values.registry from this local function's glance AST so
       // positional argument matching has parameter info to work with.
       let local_registry =
         signatures.from_single_function(
           local_sentinel,
           local_definition,
-          cache.fn_alias_types,
+          values.cache.fn_alias_types,
         )
-      let merged_registry = signatures.merge(registry, local_registry)
+      let merged_registry = signatures.merge(values.registry, local_registry)
       let #(bindings, memo) =
-        bind_variables(
-          callee_name,
-          bounds,
-          args,
-          knowledge_base,
-          caller_param_bounds,
-          lexicon,
-          merged_registry,
-          lift_operator_arg,
-          memo,
-        )
+        bind_variables(callee_name, bounds, args, merged_registry, values, memo)
       let callee_terms = list.map(recursive, collected_term)
       let #(field_bindings, memo) =
         field_forwarding_bindings(
           callee_name,
           TUnion(callee_terms),
           args,
-          lexicon,
-          caller_param_bounds,
+          values.lexicon,
+          values.bounds,
           merged_registry,
-          function_map,
-          context,
-          knowledge_base,
-          visited,
-          reading,
-          cache,
+          values.function_map,
+          values.context,
+          values.knowledge_base,
+          values.visited,
+          values.reading,
+          values.cache,
           memo,
         )
       let forwarded = forwarded_field_vars(field_bindings.terms)
+      let untraceable =
+        bounds != []
+        || dict.values(bindings)
+        |> list.any(fn(term) { term == types.TTop || states_unknown(term) })
       // Each site is re-attributed against the term this caller's bindings
       // produced: an `[Unknown]` they introduced is this call's argument, and a
       // field variable the callee left open is answered by the source of the
       // value this caller wired. A fallback share rides the same bindings as
       // the term it is a component of. A site whose term and share name no
       // variable is left as it is: no binding reaches it.
+      let rebind = fn(one: CollectedCall) {
+        let share_ground = case one.resolution.fallback {
+          types.FallbackCharged(share) -> !has_vars(share)
+          types.NoFallback -> True
+        }
+        use <- bool.guard(
+          when: !has_vars(collected_term(one)) && share_ground,
+          return: one,
+        )
+        let bind = fn(term) {
+          apply_call_bindings(
+            term,
+            bindings,
+            field_bindings.terms,
+            caller_field_bindings,
+            forwarded,
+          )
+        }
+        let resolution =
+          rebound(one.resolution, bind(collected_term(one)), {
+            field_bindings.origins
+          })
+          |> with_substituted_fallback(types.map_fallback(
+            one.resolution.fallback,
+            bind,
+          ))
+        CollectedCall(..one, resolution:)
+      }
+      // A call back into a summary still being computed reports its
+      // `[Unknown]` as an argument nothing resolves where the callee takes a
+      // callback or an argument this call binds is one nothing resolves.
       let substituted =
         list.map(recursive, fn(one) {
-          let share_ground = case one.resolution.fallback {
-            types.FallbackCharged(share) -> !has_vars(share)
-            types.NoFallback -> True
+          let bound = rebind(one)
+          case call_back(one) && untraceable {
+            True ->
+              CollectedCall(
+                ..bound,
+                resolution: Resolution(
+                  ..bound.resolution,
+                  reason: Some(UntraceableArgument),
+                  origin: None,
+                ),
+              )
+            False -> bound
           }
-          use <- bool.guard(
-            when: !has_vars(collected_term(one)) && share_ground,
-            return: one,
-          )
-          let bind = fn(term) {
-            apply_call_bindings(
-              term,
-              bindings,
-              field_bindings.terms,
-              caller_field_bindings,
-              forwarded,
-            )
-          }
-          let resolution =
-            rebound(one.resolution, bind(collected_term(one)), {
-              field_bindings.origins
-            })
-            |> with_substituted_fallback(types.map_fallback(
-              one.resolution.fallback,
-              bind,
-            ))
-          CollectedCall(..one, resolution:)
         })
       #(substituted, memo)
     }
@@ -7566,7 +7399,8 @@ fn local_polymorphic_bounds(
   variant: Definition(Function),
   cache: LocalCache,
 ) -> List(ParamBound) {
-  synthetic_fn_typed_bounds(unbound_fn_typed_params(variant, [], cache))
+  cached_callback_params(variant.definition, cache)
+  |> list.map(fn(name) { ParamBound(name, TVar(sentinel_of(name))) })
 }
 
 // Latent charges
@@ -7577,87 +7411,6 @@ fn local_polymorphic_bounds(
 // every callback a written line does not describe. A generated summary or this
 // run's inference already accounts for what the callee runs, and is charged
 // nothing more.
-
-// The resolver the latent-effect rules read the checker's knowledge through.
-fn latent_resolver(
-  context: ImportContext,
-  function_map: dict.Dict(String, Definition(Function)),
-  knowledge_base: KnowledgeBase,
-  registry: SignatureRegistry,
-  reading: typeinfo.ModuleReading,
-  caller_param_bounds: List(ParamBound),
-  lexicon: Lexicon,
-  lift_operator_arg: fn(types.ArgumentValue, List(Int), Memo) ->
-    #(Result(EffectTerm, Nil), Memo),
-) -> latent.Resolver(Memo) {
-  let lift_operator = fn(value, positions, memo) {
-    let #(operator, memo) =
-      operator_term_for_argument(
-        value,
-        positions,
-        knowledge_base,
-        caller_param_bounds,
-        lexicon,
-        registry,
-        lift_operator_arg,
-        memo,
-      )
-    #(Ok(operator), memo)
-  }
-  latent.Resolver(
-    types_at: fn(span: Span) {
-      typeinfo.types_at(reading, span.start, span.end)
-    },
-    shapes: registry.shapes,
-    shape_memo: fn(memo: Memo) { memo.shapes },
-    with_shape_memo: fn(memo: Memo, shapes) { Memo(..memo, shapes:) },
-    lift: fn(value, arity, memo) {
-      let positions = case arity, value {
-        Some(arity), _ -> positions_up_to(arity)
-        None, types.LocalRef(name:, scope: types.ModuleDefinition) ->
-          case dict.get(function_map, name) {
-            Ok(definition) ->
-              positions_up_to(list.length(definition.definition.parameters))
-            Error(Nil) -> []
-          }
-        None, _ -> []
-      }
-      case value {
-        types.FunctionRef(..) -> lift_operator(value, positions, memo)
-        _ -> lift_operator_arg(value, positions, memo)
-      }
-    },
-    lift_operator:,
-    ground: fn(value) {
-      ground_value(
-        value,
-        context,
-        function_map,
-        knowledge_base,
-        registry,
-        caller_param_bounds,
-        lexicon,
-      )
-    },
-    closure_tail: fn(value) {
-      case value {
-        types.Closure(params:, captures:, body:) ->
-          extract.closure_tail(params, captures, body, context)
-        _ -> None
-      }
-    },
-    contract: fn(name, memo) {
-      cached_contract(knowledge_base, registry, name, memo)
-    },
-    match: fn(callee, name, args) {
-      match_argument(signatures.lookup_callbacks(registry, callee), name, args).1
-    },
-    constant: fn(name) {
-      effects.catalog_constant(knowledge_base, name)
-      |> option.map(latent.Carries)
-    },
-  )
-}
 
 // What the checker traces a value the latent-effect rules cannot read alone
 // to: a caller's parameter by its bound, a receiver path by what extraction
@@ -8088,14 +7841,7 @@ fn argument_charge(
         types.CallbackKind, Ok(_) -> #(effect_term.pure(), memo)
         types.CallbackKind, Error(Nil) -> {
           let #(callback, memo) =
-            latent.resolve_callback(
-              arg.value,
-              arg.span,
-              None,
-              dict.new(),
-              resolver,
-              memo,
-            )
+            latent.callable(arg.value, arg.span, None, resolver, memo)
           #(latent.to_term(latent.escape(callback)), memo)
         }
         // A written line promises nothing for a parameter of unknown kind; a
@@ -8146,7 +7892,7 @@ fn deep_charges(
   let #(memo, charges) =
     list.map_fold(args, memo, fn(memo, arg) {
       let #(carried, memo) =
-        latent.argument_latent(arg.value, arg.span, dict.new(), resolver, memo)
+        latent.argument_latent(arg.value, arg.span, resolver, memo)
       #(memo, ArgumentCharge(arg:, term: latent.to_term(carried)))
     })
   #(charged_only(charges), memo)
@@ -8175,18 +7921,8 @@ fn substitute_at_call_site(
   effect: EffectTerm,
   fallback: types.FallbackDisposition(EffectTerm),
   call_args: dict.Dict(#(Int, Int), List(types.CallArgument)),
-  function_map: dict.Dict(String, Definition(Function)),
-  context: ImportContext,
-  knowledge_base: KnowledgeBase,
-  visited: Set(String),
-  caller_param_bounds: List(ParamBound),
-  lexicon: Lexicon,
   caller_field_bindings: dict.Dict(String, EffectTerm),
-  registry: SignatureRegistry,
-  reading: typeinfo.ModuleReading,
-  cache: LocalCache,
-  lift_operator_arg: fn(types.ArgumentValue, List(Int), Memo) ->
-    #(Result(EffectTerm, Nil), Memo),
+  values: ValueScope,
   memo: Memo,
 ) -> #(
   EffectTerm,
@@ -8200,51 +7936,27 @@ fn substitute_at_call_site(
       effect,
       fallback,
       call_args,
-      function_map,
-      context,
-      knowledge_base,
-      visited,
-      caller_param_bounds,
-      lexicon,
       caller_field_bindings,
-      registry,
-      reading,
-      cache,
-      lift_operator_arg,
+      values,
       memo,
     )
   }
   let args = call_args_for(call_args, call.span)
-  let resolver =
-    latent_resolver(
-      context,
-      function_map,
-      knowledge_base,
-      registry,
-      reading,
-      caller_param_bounds,
-      lexicon,
-      lift_operator_arg,
-    )
+  let resolver = latent_resolver(values)
   // A written line's own variables take what the latent-effect rules bind
   // them to before anything else substitutes.
   let #(contract, memo) =
-    cached_contract(knowledge_base, registry, call.name, memo)
+    cached_contract(values.knowledge_base, values.registry, call.name, memo)
   let #(bindings, memo) = case contract {
     None -> #(dict.new(), memo)
     Some(contract) ->
-      latent.bind_contract(
-        call.name,
-        contract,
-        args,
-        dict.new(),
-        resolver,
-        memo,
-      )
+      latent.bind_contract(call.name, contract, args, resolver, memo)
   }
   // A term read in its self-referential form names parameters, not the
   // line's variables: the bindings follow the same rename.
-  let bindings = case effects.declared_renames(knowledge_base, call.name) {
+  let bindings = case
+    effects.declared_renames(values.knowledge_base, call.name)
+  {
     None -> bindings
     Some(renames) -> renamed_bindings(bindings, renames)
   }
@@ -8255,8 +7967,8 @@ fn substitute_at_call_site(
     latent_call_charges(
       call.name,
       args,
-      knowledge_base,
-      registry,
+      values.knowledge_base,
+      values.registry,
       resolver,
       memo,
     )
@@ -8292,24 +8004,15 @@ fn substitute_bindings(
   effect: EffectTerm,
   fallback: types.FallbackDisposition(EffectTerm),
   call_args: dict.Dict(#(Int, Int), List(types.CallArgument)),
-  function_map: dict.Dict(String, Definition(Function)),
-  context: ImportContext,
-  knowledge_base: KnowledgeBase,
-  visited: Set(String),
-  caller_param_bounds: List(ParamBound),
-  lexicon: Lexicon,
   caller_field_bindings: dict.Dict(String, EffectTerm),
-  registry: SignatureRegistry,
-  reading: typeinfo.ModuleReading,
-  cache: LocalCache,
-  lift_operator_arg: fn(types.ArgumentValue, List(Int), Memo) ->
-    #(Result(EffectTerm, Nil), Memo),
+  values: ValueScope,
   memo: Memo,
 ) -> #(EffectTerm, types.FallbackDisposition(EffectTerm), Memo) {
-  let callee_kb_bounds = effects.lookup_param_bounds(knowledge_base, call.name)
+  let callee_kb_bounds =
+    effects.lookup_param_bounds(values.knowledge_base, call.name)
   // Fast path: concrete effect with declared bounds — nothing to
   // substitute. With no declared bounds we still need to fall through
-  // in case the registry flags auto-injectable fn-typed params.
+  // in case the values.registry flags auto-injectable fn-typed params.
   //
   use <- bool.guard(
     when: !has_vars(effect) && callee_kb_bounds != [],
@@ -8318,7 +8021,7 @@ fn substitute_bindings(
   let args = call_args_for(call_args, call.span)
   let #(effective_effects, effective_bounds) = case callee_kb_bounds {
     [_, ..] -> #(effect, callee_kb_bounds)
-    [] -> auto_bounds_from_registry(call.name, effect, args, registry)
+    [] -> auto_bounds_from_registry(call.name, effect, args, values.registry)
   }
   use <- bool.guard(when: !has_vars(effective_effects), return: #(
     effective_effects,
@@ -8330,11 +8033,8 @@ fn substitute_bindings(
       call.name,
       effective_bounds,
       args,
-      knowledge_base,
-      caller_param_bounds,
-      lexicon,
-      registry,
-      lift_operator_arg,
+      values.registry,
+      values,
       memo,
     )
   let #(field_bindings, memo) =
@@ -8342,15 +8042,15 @@ fn substitute_bindings(
       call.name,
       effective_effects,
       args,
-      lexicon,
-      caller_param_bounds,
-      registry,
-      function_map,
-      context,
-      knowledge_base,
-      visited,
-      reading,
-      cache,
+      values.lexicon,
+      values.bounds,
+      values.registry,
+      values.function_map,
+      values.context,
+      values.knowledge_base,
+      values.visited,
+      values.reading,
+      values.cache,
       memo,
     )
   let forwarded = forwarded_field_vars(field_bindings.terms)
@@ -9198,12 +8898,8 @@ fn bind_variables(
   callee_name: types.QualifiedName,
   callee_bounds: List(ParamBound),
   args: List(types.CallArgument),
-  knowledge_base: KnowledgeBase,
-  caller_param_bounds: List(ParamBound),
-  lexicon: Lexicon,
   registry: SignatureRegistry,
-  lift_operator_arg: fn(types.ArgumentValue, List(Int), Memo) ->
-    #(Result(EffectTerm, Nil), Memo),
+  values: ValueScope,
   memo: Memo,
 ) -> #(dict.Dict(String, EffectTerm), Memo) {
   let signature = signatures.lookup(registry, callee_name)
@@ -9227,471 +8923,16 @@ fn bind_variables(
             callback_positions:,
             ..,
           )) ->
-            operator_term_for_argument(
-              arg.value,
-              callback_positions,
-              knowledge_base,
-              caller_param_bounds,
-              lexicon,
-              registry,
-              lift_operator_arg,
-              memo,
-            )
-          _ ->
-            first_order_arg_effect(
-              arg,
-              knowledge_base,
-              caller_param_bounds,
-              lexicon,
-              lift_operator_arg,
-              memo,
-            )
+            print_value(values, arg.value, arg.span, callback_positions, memo)
+          _ -> first_order_term(values, arg, memo)
         }
-        // Bind the bound's free variable(s) to the argument's effect. For a
-        // first-order bound `param: [e]` that's the variable `e`; for a self-
-        // referential fn-typed bound it's the parameter name itself.
-        let var_names =
-          bound.effects |> effect_term.free_vars() |> set.to_list()
-        // Under the latent-effect rules a variable several arguments share
-        // takes the join of all of them.
-        let acc =
-          list.fold(var_names, acc, fn(d, var) {
-            latent.insert_joined(d, var, arg_effects)
-          })
-        #(acc, memo)
+        // The bound's free variables take the argument's effect, joined with
+        // what another argument already gave them.
+        #(latent.bind_all(acc, bound, arg_effects), memo)
       }
       None -> #(acc, memo)
     }
   })
-}
-
-// Lift a call argument bound to an *operator* parameter into an effect operator
-// (`TAbs`, curried when the operator takes several callbacks) so the callee's
-// `op(cb1, cb2)` application beta-reduces. A function reference `g` becomes
-// `λp1. λp2. <g's declared effect>`, abstracting over all of `g`'s callback
-// parameters in order — the body comes through the boundary that holds foreign
-// code to what declares it, so an undeclared `@external` abstracts over
-// `[Unknown]` and every application of it stays `[Unknown]`. An inline closure
-// or a same-module named function is lifted by
-// `lift_operator_arg` (which has the analysis context). `positions` are the
-// operator parameter's callback argument indices, used to abstract a closure
-// over exactly those parameters. Anything else falls back to its flat effect
-// (leaving the application stuck → `[Unknown]`).
-fn operator_term_for_argument(
-  value: types.ArgumentValue,
-  positions: List(Int),
-  knowledge_base: KnowledgeBase,
-  caller_param_bounds: List(ParamBound),
-  lexicon: Lexicon,
-  registry: SignatureRegistry,
-  lift_operator_arg: fn(types.ArgumentValue, List(Int), Memo) ->
-    #(Result(EffectTerm, Nil), Memo),
-  memo: Memo,
-) -> #(EffectTerm, Memo) {
-  case value {
-    types.FunctionRef(name) -> {
-      let body = effects.declared_effects(knowledge_base, name)
-      // Abstract over `g`'s callback params in declaration order — a discarded
-      // one where this use site supplies its argument. The outermost binder is
-      // the first param, matching the left-nested application spine built at
-      // the definition site. The recorded bounds
-      // count as fn-typed too: a running fallback's girard-typed callback has
-      // no `fn(...)` annotation for the registry to see, and without its binder
-      // the summary's variable stays free and the application goes stuck.
-      let operator =
-        signatures.callback_slots(
-          registry,
-          name,
-          value_channel_bound_names(knowledge_base, name),
-        )
-        |> signatures.supplied_slots(positions)
-        |> abstract_over_slots(body)
-      #(operator, memo)
-    }
-    // A branch over function-like options: lift each, then join the operators —
-    // `(f ⊔ g)(cb) = f(cb) ⊔ g(cb)`, an over-approximation of every branch.
-    types.Choice(options) -> {
-      let #(memo, operators) =
-        list.map_fold(options, memo, fn(memo, option) {
-          let #(op, memo) =
-            operator_term_for_argument(
-              option,
-              positions,
-              knowledge_base,
-              caller_param_bounds,
-              lexicon,
-              registry,
-              lift_operator_arg,
-              memo,
-            )
-          #(memo, op)
-        })
-      #(join_operators(operators), memo)
-    }
-    _ -> {
-      let #(lifted, memo) = lift_operator_arg(value, positions, memo)
-      case lifted {
-        Ok(operator) -> #(operator, memo)
-        Error(Nil) -> #(
-          resolve_argument_effects(
-            value,
-            knowledge_base,
-            caller_param_bounds,
-            lexicon,
-          ),
-          memo,
-        )
-      }
-    }
-  }
-}
-
-// Join several lifted operators into one that over-approximates all of them:
-// `λp. ⊔ bodies`. Descends the `TAbs` spines in lockstep, alpha-renaming each
-// operator's binder to the first's (capture-avoiding, no fresh names), and
-// unions the leaves. A spine-length mismatch (mixed abstraction / non-operator)
-// can't happen for well-typed branches but collapses conservatively to
-// `[Unknown]` if it does.
-fn join_operators(terms: List(EffectTerm)) -> EffectTerm {
-  case terms {
-    [] -> effect_term.unknown()
-    [single] -> single
-    _ -> {
-      let abstractions =
-        list.filter_map(terms, fn(term) {
-          case term {
-            types.TAbs(param, body) -> Ok(#(param, body))
-            _ -> Error(Nil)
-          }
-        })
-      let all_abstractions = list.length(abstractions) == list.length(terms)
-      case abstractions {
-        // All operators (same arity): descend under the first's binder, renaming
-        // the rest to it, and recurse on the bodies.
-        [#(binder, _), ..] if all_abstractions -> {
-          let bodies = list.map(abstractions, rename_binder(binder, _))
-          types.TAbs(binder, join_operators(bodies))
-        }
-        // At least one operator but not all — arity mismatch, be safe.
-        [_, ..] -> effect_term.unknown()
-        // All leaves: union the ground effects.
-        [] -> effect_term.normalize(types.TUnion(terms))
-      }
-    }
-  }
-}
-
-// Alpha-rename an abstraction's body to use `binder` in place of its own
-// parameter, so several operators can be joined under one shared binder.
-fn rename_binder(
-  binder: String,
-  abstraction: #(String, EffectTerm),
-) -> EffectTerm {
-  let #(param, body) = abstraction
-  case param == binder {
-    True -> body
-    False ->
-      effect_term.subst(body, dict.from_list([#(param, types.TVar(binder))]))
-  }
-}
-
-// Build the closure that lifts an operator argument we can only resolve with a
-// function's analysis context — an inline closure (analyse its body), a
-// same-module named function (transitively analyse its definition, since
-// siblings aren't in the KB during their module's inference pass), or a
-// returned operator (`pick()` — resolve the producer's inferred returned
-// operator from the KB, or on-demand for a same-module producer). `positions`
-// are the operator parameter's callback argument indices. `visited` guards the
-// recursion (self-reference / cyclic producers).
-fn build_lift_operator_arg(
-  context: ImportContext,
-  function_map: dict.Dict(String, Definition(Function)),
-  knowledge_base: KnowledgeBase,
-  visited: Set(String),
-  registry: SignatureRegistry,
-  reading: typeinfo.ModuleReading,
-  ambient_operators: OperatorShapes,
-  // The binder each in-scope parameter's bound is kept for, by name.
-  binders: dict.Dict(String, Int),
-  sentinel_params: Set(String),
-  cache: LocalCache,
-) -> fn(types.ArgumentValue, List(Int), Memo) ->
-  #(Result(EffectTerm, Nil), Memo) {
-  fn(value: types.ArgumentValue, positions: List(Int), memo: Memo) {
-    case value {
-      types.Closure(params, captures, body) -> {
-        let #(operator, memo) =
-          analyze_closure(
-            params,
-            captures,
-            body,
-            positions,
-            context,
-            function_map,
-            knowledge_base,
-            visited,
-            registry,
-            reading,
-            ambient_operators,
-            binders,
-            sentinel_params,
-            cache,
-            memo,
-          )
-        #(Ok(operator), memo)
-      }
-      // A reference no binding covered names the module's own function; a
-      // lexical one names a parameter, which no definition answers for.
-      types.LocalRef(name:, scope: types.ModuleDefinition) ->
-        // Guard against a function passed as an operator argument to itself:
-        // `visited` already carries the call stack, so a name on it would loop.
-        case set.contains(visited, name), dict.get(function_map, name) {
-          False, Ok(definition) -> {
-            let #(operator, memo) =
-              lift_local_function(
-                name,
-                definition,
-                positions,
-                context,
-                function_map,
-                knowledge_base,
-                visited,
-                registry,
-                reading,
-                cache,
-                memo,
-              )
-            #(Ok(operator), memo)
-          }
-          // A reference to a function already being walked up the stack: what
-          // it does with the callbacks it is handed is the summary that walk is
-          // computing, as at a call back into it.
-          True, Ok(definition) -> #(
-            Ok(recursive_reference(name, definition, positions, cache, memo)),
-            memo,
-          )
-          _, Error(Nil) -> #(Error(Nil), memo)
-        }
-      // A producer parameter passed on reads as its sentinel, as the
-      // producer's own body reads it.
-      types.ReturnedOperator(callee, args) | types.CallResult(callee, args) -> {
-        let producer_params = set.to_list(sentinel_params)
-        let #(resolved, memo) =
-          resolve_returned_operator(
-            callee,
-            args,
-            context,
-            function_map,
-            knowledge_base,
-            visited,
-            registry,
-            reading,
-            list.map(producer_params, sentinel_bound),
-            Lexicon(
-              binders: dict.take(binders, producer_params),
-              own: set.new(),
-            ),
-            cache,
-            memo,
-          )
-        #(result.map(resolved, fn(found) { found.0 }), memo)
-      }
-      types.Capture(..) ->
-        capture_operator(
-          value,
-          positions,
-          context,
-          function_map,
-          knowledge_base,
-          visited,
-          registry,
-          reading,
-          ambient_operators,
-          binders,
-          sentinel_params,
-          cache,
-          build_lift_operator_arg(
-            context,
-            function_map,
-            knowledge_base,
-            visited,
-            registry,
-            reading,
-            ambient_operators,
-            binders,
-            sentinel_params,
-            cache,
-          ),
-          memo,
-        )
-      _ -> #(Error(Nil), memo)
-    }
-  }
-}
-
-// A capture `f(a, _, c)` as an operator over its own parameter: evaluating the
-// arguments it fixes, walked where the capture is written, and the one call it
-// makes — its target with those arguments and the parameter at the hole —
-// resolved as that call is wherever it is written, through the target's
-// knowledge-base entry or the same-module definition's summary, never by
-// walking the target's body again. A target neither names reads `[Unknown]`.
-fn capture_operator(
-  value: types.ArgumentValue,
-  positions: List(Int),
-  context: ImportContext,
-  function_map: dict.Dict(String, Definition(Function)),
-  knowledge_base: KnowledgeBase,
-  visited: Set(String),
-  registry: SignatureRegistry,
-  reading: typeinfo.ModuleReading,
-  ambient_operators: OperatorShapes,
-  binders: dict.Dict(String, Int),
-  sentinel_params: Set(String),
-  cache: LocalCache,
-  lift_operator_arg: fn(types.ArgumentValue, List(Int), Memo) ->
-    #(Result(EffectTerm, Nil), Memo),
-  memo: Memo,
-) -> #(Result(EffectTerm, Nil), Memo) {
-  let hole = latent.capture_hole
-  let bounds = [ParamBound(hole, TVar(hole))]
-  let names = case value {
-    types.Capture(span:, ..) ->
-      Lexicon(
-        binders: dict.from_list([#(hole, span.start)]),
-        own: set.from_list([hole]),
-      )
-    _ -> empty_lexicon()
-  }
-  let #(called, memo) = case value {
-    types.Capture(span:, target: types.FunctionRef(name:), ..) -> {
-      let call = types.ResolvedCall(name:, span:)
-      let looked_up = lookup_parts(knowledge_base, name, NoKnownEffects)
-      let #(concrete, concrete_fallback, charges, memo) =
-        substitute_at_call_site(
-          call,
-          looked_up.term,
-          looked_up.fallback,
-          capture_call_args(span, value),
-          function_map,
-          context,
-          knowledge_base,
-          visited,
-          bounds,
-          names,
-          dict.new(),
-          registry,
-          reading,
-          cache,
-          lift_operator_arg,
-          memo,
-        )
-      let resolution =
-        substituted(
-          looked_up,
-          effect_term.normalize(TUnion([concrete, union_of_charges(charges)])),
-        )
-        |> with_substituted_fallback(concrete_fallback)
-      #(Ok([CollectedCall(call:, resolution:)]), memo)
-    }
-    types.Capture(
-      span:,
-      target: types.LocalRef(name:, scope: types.ModuleDefinition),
-      ..,
-    ) ->
-      case
-        dict.has_key(function_map, name),
-        set.contains(memo.capturing, name) && !set.contains(visited, name)
-      {
-        False, _ | True, True -> #(Error(Nil), memo)
-        True, False -> {
-          let outer = memo.capturing
-          let memo = Memo(..memo, capturing: set.insert(outer, name))
-          let local_call =
-            types.LocalCall(
-              function: name,
-              span:,
-              scope: types.ModuleDefinition,
-            )
-          let #(recursive, memo) =
-            resolve_unknown_local(
-              local_call,
-              call_args_for(capture_call_args(span, value), span),
-              visited,
-              function_map,
-              context,
-              knowledge_base,
-              registry,
-              reading,
-              cache,
-              memo,
-            )
-          let #(collected, memo) =
-            substitute_local_call_effects(
-              recursive,
-              local_call,
-              capture_call_args(span, value),
-              function_map,
-              context,
-              knowledge_base,
-              visited,
-              bounds,
-              names,
-              dict.new(),
-              registry,
-              reading,
-              cache,
-              lift_operator_arg,
-              memo,
-            )
-          #(Ok(collected), Memo(..memo, capturing: outer))
-        }
-      }
-    _ -> #(Error(Nil), memo)
-  }
-  let #(evaluation, memo) = case value {
-    types.Capture(evaluated: [_, ..] as evaluated, captures:, ..) ->
-      analyze_closure(
-        [],
-        captures,
-        list.map(evaluated, glance.Expression),
-        [],
-        context,
-        function_map,
-        knowledge_base,
-        visited,
-        registry,
-        reading,
-        ambient_operators,
-        binders,
-        sentinel_params,
-        cache,
-        memo,
-      )
-    _ -> #(effect_term.pure(), memo)
-  }
-  #(
-    result.map(called, fn(collected) {
-      let body =
-        effect_term.normalize(TUnion([evaluation, union_of(collected)]))
-      case list.contains(positions, 0) {
-        True -> types.TAbs(hole, body)
-        False ->
-          effect_term.normalize(effect_term.subst(
-            body,
-            dict.from_list([#(hole, effect_term.pure())]),
-          ))
-      }
-    }),
-    memo,
-  )
-}
-
-// The arguments of a capture's one call, keyed as extraction keys a call's.
-fn capture_call_args(
-  span: Span,
-  value: types.ArgumentValue,
-) -> dict.Dict(#(Int, Int), List(types.CallArgument)) {
-  dict.from_list([#(extract.span_key(span), latent.capture_arguments(value))])
 }
 
 // A producer's knowledge-base key. A same-module callee carries no module of its
@@ -9974,38 +9215,27 @@ fn bind_producer_params(
   let synth =
     effect_term.free_vars(operator)
     |> set.filter(fn(v) {
-      !is_field_path_var(v)
-      && !is_recursion_marker(v)
-      && !set.contains(introduced, v)
+      !is_field_path_var(v) && !set.contains(introduced, v)
     })
     |> set.to_list()
     |> list.map(self_referential_bound)
   let bounds = list.append(scoping, synth)
-  let lift =
-    build_lift_operator_arg(
-      context,
-      function_map,
-      knowledge_base,
-      visited,
-      registry,
-      reading,
-      dict.new(),
-      dict.new(),
-      set.new(),
-      cache,
+  let values =
+    ValueScope(
+      function_map:,
+      context:,
+      knowledge_base:,
+      registry:,
+      reading:,
+      cache:,
+      bounds: caller_param_bounds,
+      lexicon:,
+      operators: dict.new(),
+      visited:,
+      deeps: set.new(),
     )
   let #(bindings, memo) =
-    bind_variables(
-      callee,
-      bounds,
-      args,
-      knowledge_base,
-      caller_param_bounds,
-      lexicon,
-      effective_registry,
-      lift,
-      memo,
-    )
+    bind_variables(callee, bounds, args, effective_registry, values, memo)
   #(effect_term.normalize(effect_term.subst(operator, bindings)), memo)
 }
 
@@ -10019,379 +9249,6 @@ fn unresolved_return(
     Ok(operator) -> unresolved_operator(operator, in_scope)
     Error(_) -> True
   }
-}
-
-// Analyse an inline closure's body as if its parameters were fn-typed, then
-// abstract over the parameters at the operator's callback `positions`, in
-// order — turning `fn(cb) { cb(x) }` (position `[0]`) into the operator
-// `λcb. [cb]`, and `fn(f, g) { f(); g() }` (positions `[0, 1]`) into
-// `λf. λg. [f, g]`. This lets a closure passed to an operator parameter
-// beta-reduce just like a named function reference. With no positions (operator
-// info missing) it falls back to abstracting over the first parameter.
-fn analyze_closure(
-  params: List(String),
-  captures: List(types.Captured),
-  body: List(Statement),
-  positions: List(Int),
-  context: ImportContext,
-  function_map: dict.Dict(String, Definition(Function)),
-  knowledge_base: KnowledgeBase,
-  visited: Set(String),
-  registry: SignatureRegistry,
-  reading: typeinfo.ModuleReading,
-  ambient_operators: OperatorShapes,
-  // The binder each in-scope parameter's bound is kept for, by name; the
-  // ambient operators' are read from it.
-  binders: dict.Dict(String, Int),
-  // Producer parameters seeded as `$op$`-prefixed sentinels (Fix D), so a residual
-  // leaked var can never merge with a genuine producer param of the same name.
-  // Empty for every use other than computing a producer's returned-operator summary.
-  sentinel_params: Set(String),
-  cache: LocalCache,
-  memo: Memo,
-) -> #(EffectTerm, Memo) {
-  // Memoize closure analysis. `use`-desugaring nests each continuation inside the
-  // previous one, so a naive walk re-analyses the same closure once per path that
-  // reaches it — exponential on a long `use` chain (a record decoder, say). A
-  // closure is uniquely identified within a module by its body's source position,
-  // and its result depends besides on the lifting `positions`, the in-scope
-  // ambient operators and their binders, which ancestors are visited, and which
-  // of those ambient operators are sentinel-seeded; key by all five.
-  let ambient_binders = dict.take(binders, dict.keys(ambient_operators))
-  let key = #(
-    closure_body_start(body),
-    positions,
-    list.sort(dict.to_list(ambient_binders), fn(left, right) {
-      string.compare(left.0, right.0)
-    }),
-    list.sort(set.to_list(visited), string.compare),
-    list.sort(set.to_list(sentinel_params), string.compare),
-  )
-  case dict.get(memo.closures, key) {
-    Ok(cached) -> #(cached, memo)
-    Error(Nil) -> {
-      let #(operator, memo) =
-        analyze_closure_uncached(
-          params,
-          captures,
-          body,
-          positions,
-          context,
-          function_map,
-          knowledge_base,
-          visited,
-          registry,
-          reading,
-          ambient_operators,
-          ambient_binders,
-          sentinel_params,
-          cache,
-          memo,
-        )
-      #(
-        operator,
-        Memo(..memo, closures: dict.insert(memo.closures, key, operator)),
-      )
-    }
-  }
-}
-
-fn analyze_closure_uncached(
-  params: List(String),
-  captures: List(types.Captured),
-  body: List(Statement),
-  positions: List(Int),
-  context: ImportContext,
-  function_map: dict.Dict(String, Definition(Function)),
-  knowledge_base: KnowledgeBase,
-  visited: Set(String),
-  registry: SignatureRegistry,
-  reading: typeinfo.ModuleReading,
-  ambient_operators: OperatorShapes,
-  ambient_binders: dict.Dict(String, Int),
-  sentinel_params: Set(String),
-  cache: LocalCache,
-  memo: Memo,
-) -> #(EffectTerm, Memo) {
-  // A display name for the synthetic glance function wrapping the closure body,
-  // not a call-site sentinel: nothing decodes it, so it stays a plain literal.
-  let synthetic =
-    Function(
-      location: Span(0, 0),
-      name: "<closure>",
-      publicity: Private,
-      parameters: [],
-      return: None,
-      body:,
-    )
-  // A closure parameter shadows an enclosing ambient operator of the same name:
-  // drop the stale callback positions so calls to the parameter aren't treated
-  // as applications of the (differently-shaped) enclosing operator. Shadowing
-  // also removes it from `ambient_operators`, so a shadowed producer param is
-  // seeded real below (not as a sentinel) — the closure's own binder wins.
-  let ambient_operators =
-    list.fold(params, ambient_operators, fn(acc, param) {
-      dict.delete(acc, param)
-    })
-  let ambient_binders = dict.take(ambient_binders, dict.keys(ambient_operators))
-  // Which closure parameters to abstract over: those at the operator's callback
-  // positions (in order). `positions` is authoritative — derived from the
-  // operator parameter's type at the call site — so an empty list means the
-  // callback is first-order (no parameters to abstract, its body is the ground
-  // effect), not "unknown".
-  let callback_params =
-    list.filter_map(positions, fn(position) { extract.at(params, position) })
-  // Give each callback binder a lexically-unique internal sentinel (keyed by this
-  // closure's body position). Body calls to the callback then resolve to its
-  // sentinel var, staying distinct from any residual effect variable that happens
-  // to share the binder's source name — otherwise the `TAbs` below would capture
-  // that residual, hide it from `free_vars`, and silently drop it (unsound). The
-  // sentinels are ground out and renamed back to the real names before the
-  // abstraction is built.
-  let callback_sentinels =
-    callback_params
-    |> list.map(fn(name) {
-      #(name, callback_binder_sentinel(closure_body_start(body), name))
-    })
-    |> dict.from_list()
-  // Seed every closure parameter — and every ambient operator parameter from an
-  // enclosing producer — as a bound, so calls to them inside the body resolve to
-  // their effect variable (the local-call branch matches on `param_bounds`, and
-  // the ambient ones are also flagged as operators). A callback parameter is
-  // seeded with its unique sentinel; an ambient operator that is a *producer*
-  // parameter (in `sentinel_params`) is seeded with the sentinel effect
-  // `$op$name` (Fix D S3); every other closure param stays self-referential.
-  let bounds =
-    list.append(
-      list.map(params, fn(name) {
-        case dict.get(callback_sentinels, name) {
-          Ok(sentinel) -> ParamBound(name, TVar(sentinel))
-          Error(Nil) -> self_referential_bound(name)
-        }
-      }),
-      list.map(dict.keys(ambient_operators), fn(name) {
-        case set.contains(sentinel_params, name) {
-          True -> sentinel_bound(name)
-          False -> self_referential_bound(name)
-        }
-      }),
-    )
-  let #(body_pairs, memo) =
-    collect_effects(
-      synthetic,
-      function_map,
-      context,
-      knowledge_base,
-      visited,
-      bounds,
-      registry,
-      reading,
-      ClosureFrame(
-        params:,
-        site: closure_body_start(body),
-        captures:,
-        ambient: ambient_operators,
-        ambient_binders:,
-      ),
-      cache,
-      memo,
-    )
-  let body_term = union_of(body_pairs)
-  // Ground any residual effect variable that collides with a callback binder's
-  // source name: with the callback seeded as a sentinel, a surviving real-named
-  // free var is an unrelated residual (from an unresolvable inner call), not the
-  // callback — grounding it now, while the two are still distinct, keeps the
-  // abstraction from capturing and later discharging it.
-  let body_term =
-    ground_vars(
-      body_term,
-      set.intersection(
-        effect_term.free_vars(body_term),
-        set.from_list(callback_params),
-      ),
-    )
-  // Rename each sentinel back to its callback's source name (residuals are ground,
-  // so the name is now collision-free), then abstract over the real names in
-  // callback order.
-  let rename =
-    callback_sentinels
-    |> dict.to_list()
-    |> list.map(fn(pair) { #(pair.1, TVar(pair.0)) })
-    |> dict.from_list()
-  let body_term = effect_term.subst(body_term, rename)
-  let operator =
-    list.fold_right(callback_params, body_term, fn(acc, param) {
-      types.TAbs(param, acc)
-    })
-  #(operator, memo)
-}
-
-// The source offset of a closure body's first statement — a stable per-module
-// identity for the closure, used to memoize its analysis. An empty body (no
-// statements, hence nothing distinguishing) keys on `-1`.
-fn closure_body_start(body: List(Statement)) -> Int {
-  extract.closure_site(body)
-}
-
-fn lift_local_function(
-  name: String,
-  definition: Definition(Function),
-  positions: List(Int),
-  context: ImportContext,
-  function_map: dict.Dict(String, Definition(Function)),
-  knowledge_base: KnowledgeBase,
-  visited: Set(String),
-  registry: SignatureRegistry,
-  reading: typeinfo.ModuleReading,
-  cache: LocalCache,
-  memo: Memo,
-) -> #(EffectTerm, Memo) {
-  let function = definition.definition
-  // A sibling a declaration answers for is lifted from that declaration, not
-  // from the body beside it — the rule a direct same-module call into it
-  // already follows — abstracted over its own callback parameters so an
-  // application of the lifted operator still reduces.
-  //
-  // An `@external` has no body to lift at all: walking the empty or fallback
-  // body would lift an undeclared one to `[]`, and a caller passing it to a
-  // higher-order helper would inherit that `[]` while a direct call to the
-  // same name inherits `[Unknown]`.
-  //
-  // Ordinary Gleam under a module-level `assume` has a body, and walking it is
-  // just as wrong: the line is what its callers pay, and a helper that happens
-  // not to call the callback it is handed lifts to `λcb. []` — handing a
-  // caller a free pass the same line refuses a direct call. The term is the
-  // value channel's for that reason, so the sibling reference and a
-  // cross-module one read one answer.
-  //
-  // The bounds name callback parameters the signature does not: a running
-  // fallback's girard-typed callback carries no `fn(...)` annotation, and
-  // without its binder the term's variable stays free and the application goes
-  // stuck.
-  let #(declares, memo) =
-    declares_for_callers(
-      definition,
-      context,
-      function_map,
-      knowledge_base,
-      registry,
-      reading,
-      cache,
-      memo,
-    )
-  use <- bool.lazy_guard(when: declares, return: fn() {
-    let qualified = QualifiedName(module: context.module_path, function: name)
-    let declared = effects.declared_effects(knowledge_base, qualified)
-    let operator =
-      signatures.function_callback_slots(
-        function,
-        cache.fn_alias_types,
-        value_channel_bound_names(knowledge_base, qualified),
-      )
-      |> signatures.supplied_slots(positions)
-      |> abstract_over_slots(declared)
-    #(operator, memo)
-  })
-  let slots =
-    signatures.supplied_slots(cached_callback_slots(function, cache), positions)
-  let scc = dict.get(cache.scc_id, name) |> result.unwrap(-1)
-  case set.contains(cache.collapsible, scc) {
-    // A first-order function in a collapsible SCC lifts to its full-reachability
-    // effect, which is the component's shared collapsed analysis — reuse it
-    // rather than re-walking. A callback it discards still takes a binder, so
-    // an application of the lifted operator reduces rather than going stuck.
-    True -> {
-      let #(pairs, memo) =
-        collapsed_member_view(
-          name,
-          scc,
-          function_map,
-          context,
-          knowledge_base,
-          registry,
-          reading,
-          cache,
-          memo,
-        )
-      #(abstract_over_slots(slots, union_of(pairs)), memo)
-    }
-    // Otherwise memoize like `memoized_local`'s polymorphic path, but for the
-    // operator-lifting of a function reference (an encoder passed to a codec
-    // combinator, reached through deep reference chains). Keyed distinctly from
-    // the local-call memo; the precise `visited ∩ SCC` ancestors when the lifted
-    // function is itself effect-polymorphic.
-    False -> {
-      let #(_, ancestors) = memo_key(name, visited, cache)
-      let key = #(name, ancestors)
-      let #(body, memo) = case dict.get(memo.lifts, key) {
-        Ok(cached) -> #(cached, memo)
-        Error(Nil) ->
-          lift_operator_miss(
-            name,
-            definition,
-            key,
-            context,
-            function_map,
-            knowledge_base,
-            visited,
-            registry,
-            reading,
-            cache,
-            memo,
-          )
-      }
-      #(abstract_over_slots(slots, body), memo)
-    }
-  }
-}
-
-// Compute (and cache) the body of a same-module function's operator lift on a
-// `lifts` memo miss: analyse its body with its fn-typed params seeded as
-// self-referential variables. The caller abstracts it over the slots its use
-// site supplies.
-fn lift_operator_miss(
-  name: String,
-  definition: Definition(Function),
-  key: #(String, List(String)),
-  context: ImportContext,
-  function_map: dict.Dict(String, Definition(Function)),
-  knowledge_base: KnowledgeBase,
-  visited: Set(String),
-  registry: SignatureRegistry,
-  reading: typeinfo.ModuleReading,
-  cache: LocalCache,
-  memo: Memo,
-) -> #(EffectTerm, Memo) {
-  let function = definition.definition
-  // The canonical callback set, in declaration order: a callback carrying no
-  // `fn(...)` annotation is seeded here too, or the lifted term's variable
-  // stays free and the application goes stuck.
-  let bounds =
-    list.map(cached_callback_params(function, cache), self_referential_bound)
-  let #(body_pairs, memo) = {
-    use memo <- walk_recursive(
-      name,
-      definition,
-      fn() { path_bound([name], function_map, context, registry) },
-      cache,
-      memo,
-    )
-    collect_effects(
-      without_returned_closure(function),
-      function_map,
-      context,
-      knowledge_base,
-      set.insert(visited, name),
-      bounds,
-      registry,
-      reading,
-      FunctionFrame,
-      cache,
-      memo,
-    )
-  }
-  let body = union_of(body_pairs)
-  #(body, Memo(..memo, lifts: dict.insert(memo.lifts, key, body)))
 }
 
 // Abstract `body` over a function's callback slots, the first slot outermost. A
@@ -10439,6 +9296,8 @@ type ValueScope {
     lexicon: Lexicon,
     operators: OperatorShapes,
     visited: Set(String),
+    // The named functions whose activation is being read further up.
+    deeps: Set(QualifiedName),
   )
 }
 
@@ -10481,17 +9340,20 @@ fn function_summary(
             [],
             latent.Summary(params, effect_term.pure(), latent.Pending),
           ),
-          widened: fn(_) {
+          widened: fn(why) {
             flow.Entry(
               [
                 CollectedCall(
                   call: types.ResolvedCall(
-                    name: QualifiedName(module: "", function: name),
+                    name: QualifiedName(
+                      module: scope.context.module_path,
+                      function: name,
+                    ),
                     span: definition.definition.location,
                   ),
                   resolution: Resolution(
                     term: effect_term.unknown(),
-                    reason: Some(WidenedSummary),
+                    reason: Some(WidenedSummary(why)),
                     origin: None,
                     fallback: types.NoFallback,
                   ),
@@ -10500,12 +9362,12 @@ fn function_summary(
               latent.Summary(
                 params,
                 effect_term.unknown(),
-                latent.Unknown(None),
+                latent.Unknown(Some(WidenedSummary(why))),
               ),
             )
           },
-          keeps_members: first_order_component(name, scope.cache),
-          settled_answers: True,
+          keeps_members: first_order_component(name, scope),
+          member: fn(key, head, own) { component_view(scope, key, head, own) },
         )
       let #(read, memo) =
         flow.summary(
@@ -10520,17 +9382,207 @@ fn function_summary(
   }
 }
 
-// Whether every function of `name`'s component takes no named callback, so a
-// call into any of them reaches the same calls whatever it passes.
-fn first_order_component(name: String, cache: LocalCache) -> Bool {
-  let members = case dict.get(cache.scc_id, name) {
-    Ok(scc) -> dict.get(cache.members, scc) |> result.unwrap([name])
+// A collected call with every field path deeper than `depth` read as
+// `[Unknown]`: a path that only a call back in builds, past what its component
+// writes, is not kept.
+fn within_depth(call: CollectedCall, depth: Int) -> CollectedCall {
+  let deep = fn(term) {
+    effect_term.free_vars(term)
+    |> set.filter(fn(variable) {
+      list.length(string.split(variable, ".")) > depth
+    })
+  }
+  let ground = fn(term) { ground_vars(term, deep(term)) }
+  let vars = deep(call.resolution.term)
+  case set.is_empty(vars) {
+    True -> call
+    False ->
+      CollectedCall(
+        ..call,
+        resolution: Resolution(
+          ..call.resolution,
+          term: effect_term.normalize(ground_vars(call.resolution.term, vars)),
+          fallback: types.map_fallback(call.resolution.fallback, ground),
+        ),
+      )
+  }
+}
+
+// The deepest field path, in segments, a body of `name`'s component writes: a
+// field call's receiver and field, or a receiver path passed as an argument.
+fn component_path_depth(
+  scope: ValueScope,
+  name: String,
+  memo: Memo,
+) -> #(Int, Memo) {
+  let members = component_members(scope, name)
+  list.fold(members, #(0, memo), fn(acc, member) {
+    let #(deepest, memo) = acc
+    case
+      dict.get(memo.path_depths, member),
+      dict.get(scope.function_map, member)
+    {
+      Ok(depth), _ -> #(int.max(deepest, depth), memo)
+      Error(Nil), Error(Nil) -> acc
+      Error(Nil), Ok(definition) -> {
+        let depth =
+          function_path_depth(
+            definition,
+            scope.context,
+            PipeEvidence(
+              reading: scope.reading,
+              registry: scope.registry,
+              function_map: scope.function_map,
+            ),
+          )
+        #(
+          int.max(deepest, depth),
+          Memo(
+            ..memo,
+            path_depths: dict.insert(memo.path_depths, member, depth),
+          ),
+        )
+      }
+    }
+  })
+}
+
+// The deepest field path, in segments, one function's body writes.
+fn function_path_depth(
+  definition: Definition(Function),
+  context: ImportContext,
+  evidence: PipeEvidence,
+) -> Int {
+  let found = function_calls(definition.definition, context, evidence)
+  let segments = fn(path) { list.length(string.split(path, ".")) }
+  let fields = list.map(found.field, fn(call) { segments(call.object) + 1 })
+  let paths =
+    dict.values(found.call_args)
+    |> list.flatten
+    |> list.filter_map(fn(arg) {
+      case arg.value {
+        types.ReceiverPath(path:, ..) -> Ok(segments(path))
+        _ -> Error(Nil)
+      }
+    })
+  list.fold(list.append(fields, paths), 0, int.max)
+}
+
+// The members of `name`'s component, `name` alone outside one.
+fn component_members(scope: ValueScope, name: String) -> List(String) {
+  case dict.get(scope.cache.scc_id, name) {
+    Ok(scc) -> dict.get(scope.cache.members, scc) |> result.unwrap([name])
     Error(Nil) -> [name]
   }
+}
+
+// A call back into a member of a component of first-order functions while the
+// component is walked: the union the walk is building holds the members'
+// calls, so the call adds only the variables of the member's parameters that
+// union names, which it binds to its own arguments.
+fn component_call_back(
+  qualified: QualifiedName,
+  span: Span,
+  definition: Definition(Function),
+  entry: flow.Entry(CollectedCall),
+) -> List(CollectedCall) {
+  let own = named_function_params(definition.definition)
+  case
+    effect_term.free_vars(entry.summary.cost)
+    |> set.filter(fn(variable) { set.contains(own, path_root(variable)) })
+    |> set.to_list
+    |> list.sort(string.compare)
+  {
+    [] -> []
+    variables -> [
+      plain_call(
+        types.ResolvedCall(name: qualified, span:),
+        effect_term.normalize(TUnion(list.map(variables, TVar))),
+      ),
+    ]
+  }
+}
+
+// What a member of a component of first-order functions answers with: the
+// union its head's walk built, with the variables of parameters only its other
+// members have read as nothing, since a call into it binds its own.
+fn component_view(
+  scope: ValueScope,
+  key: flow.Key,
+  head: flow.Entry(CollectedCall),
+  own: flow.Entry(CollectedCall),
+) -> flow.Entry(CollectedCall) {
+  let parameters = fn(name) {
+    dict.get(scope.function_map, name)
+    |> result.map(fn(definition) {
+      named_function_params(definition.definition)
+    })
+    |> result.unwrap(set.new())
+  }
+  case key.subject {
+    flow.Written(..) -> own
+    flow.Named(name) -> {
+      let members = component_members(scope, name)
+      let mine = parameters(name)
+      let foreign =
+        list.filter(members, fn(member) { member != name })
+        |> list.fold(set.new(), fn(acc, member) {
+          set.union(acc, parameters(member))
+        })
+        |> set.difference(mine)
+      let calls = list.map(head.calls, pure_parameters(_, foreign))
+      flow.Entry(
+        calls,
+        latent.Summary(own.summary.params, union_of(calls), own.summary.result),
+      )
+    }
+  }
+}
+
+// `call` with each variable rooted in one of `parameters` read as nothing.
+fn pure_parameters(
+  call: CollectedCall,
+  parameters: Set(String),
+) -> CollectedCall {
+  let dropped =
+    effect_term.free_vars(call.resolution.term)
+    |> set.filter(fn(variable) { set.contains(parameters, path_root(variable)) })
+  use <- bool.guard(set.is_empty(dropped), call)
+  let pure =
+    set.to_list(dropped)
+    |> list.map(fn(variable) { #(variable, effect_term.pure()) })
+    |> dict.from_list
+  let term = effect_term.subst(call.resolution.term, pure)
+  CollectedCall(
+    ..call,
+    resolution: Resolution(..call.resolution, term: effect_term.normalize(term)),
+  )
+}
+
+// Whether `name`'s component is read as one pool of calls: every member takes
+// no named callback, has a Gleam body, and is answered by no catalog line, so
+// a call into any of them reaches the same calls whatever it passes.
+fn first_order_component(name: String, scope: ValueScope) -> Bool {
+  let members = component_members(scope, name)
   list.all(members, fn(member) {
-    dict.get(cache.callback_slots, member)
+    dict.get(scope.cache.callback_slots, member)
     |> result.map(signatures.slot_names)
     == Ok([])
+    && case dict.get(scope.function_map, member) {
+      Ok(definition) ->
+        !foreign_definition(definition, scope.context.package_targets)
+      Error(Nil) -> False
+    }
+    && case
+      declaration_resolution(
+        scope.knowledge_base,
+        QualifiedName(module: scope.context.module_path, function: member),
+      )
+    {
+      Some(Resolution(origin: Some(origin), ..)) ->
+        !effects.is_catalog_origin(origin)
+      Some(Resolution(origin: None, ..)) | None -> True
+    }
   })
 }
 
@@ -10539,9 +9591,19 @@ fn summary_parameters(
   function: Function,
   cache: LocalCache,
 ) -> List(latent.Parameter) {
-  let shapes = signatures.operator_param_shapes(function, cache.fn_alias_types)
-  cached_callback_slots(function, cache)
-  |> list.filter_map(fn(slot) {
+  slot_parameters(
+    cached_callback_slots(function, cache),
+    signatures.operator_param_shapes(function, cache.fn_alias_types),
+  )
+}
+
+// The named callback slots as a summary's parameters, each taking the
+// callbacks `shapes` gives its operator.
+fn slot_parameters(
+  slots: List(signatures.CallbackSlot),
+  shapes: OperatorShapes,
+) -> List(latent.Parameter) {
+  list.filter_map(slots, fn(slot) {
     case slot {
       signatures.NamedSlot(position:, name:) ->
         Ok(latent.Parameter(
@@ -10599,34 +9661,65 @@ fn function_entry(
     extract.return_value(
       function,
       body_imports(scope.context, scope.knowledge_base),
-    )
-  {
-    Ok(value) -> value_form(inner, value, memo)
-    Error(Nil) -> #(latent.Unknown(None), memo)
-  }
-  let memo =
-    flow.spend(memo, list.length(calls) + flow.size(result), summaries_access())
-  #(
-    flow.Entry(
-      list.unique(calls),
-      latent.Summary(params, union_of(calls), result),
     ),
+    list.last(function.body)
+  {
+    Ok(value), Ok(glance.Expression(tail)) ->
+      value_form(inner, value, tail.location, memo)
+    _, _ -> #(latent.Unknown(None), memo)
+  }
+  let #(written, memo) = component_path_depth(scope, function.name, memo)
+  let members = component_members(scope, function.name)
+  let calls =
+    list.map(calls, fn(call) {
+      case
+        call.call.name.module == scope.context.module_path
+        && list.contains(members, call.call.name.function)
+      {
+        True -> within_depth(call, written + 2)
+        False -> call
+      }
+    })
+  spent_entry(
+    list.unique(calls),
+    calls,
+    latent.Summary(params, union_of(calls), result),
     memo,
   )
 }
 
-// The value an argument expression holds, read in `scope`.
+// A summary's entry holding `kept`, its computation charged for the `calls` it
+// collected and the size of what it states.
+fn spent_entry(
+  kept: List(CollectedCall),
+  calls: List(CollectedCall),
+  summary: latent.Summary,
+  memo: Memo,
+) -> #(flow.Entry(CollectedCall), Memo) {
+  let units =
+    list.length(calls)
+    + effect_term.size(summary.cost)
+    + latent.size(summary.result)
+  #(flow.Entry(kept, summary), flow.spend(memo, units, summaries_access()))
+}
+
+// The value the expression written at `span` holds, read in `scope`.
 fn value_form(
   scope: ValueScope,
   value: types.ArgumentValue,
+  span: Span,
   memo: Memo,
 ) -> #(latent.Form, Memo) {
-  flow.value_of(value, value_walker(scope, memo), memo)
+  flow.value_of(value, span, value_walker(scope, memo), memo)
 }
 
 fn value_walker(scope: ValueScope, memo: Memo) -> flow.Walker(Memo) {
   flow.Walker(
     target: summary_key(flow.Named(""), memo).target,
+    free: fn(span, memo) { proven_free(scope, span, latent.WholeType, memo) },
+    free_result: fn(span, memo) {
+      proven_free(scope, span, latent.ReturnedType, memo)
+    },
     local: fn(name) {
       case dict.has_key(scope.function_map, name) {
         True ->
@@ -10645,17 +9738,43 @@ fn value_walker(scope: ValueScope, memo: Memo) -> flow.Walker(Memo) {
       closure_form(scope, params, captures, body, memo)
     },
     capture: fn(value, memo) { capture_form(scope, value, memo) },
-    call: fn(callee, args, memo) { call_form(scope, callee, args, memo) },
-    constructor: fn(memo) {
-      #(
-        latent.Closure(
-          -1,
-          latent.Summary([], effect_term.pure(), latent.Unknown(None)),
-        ),
-        memo,
-      )
+    collapse: fn(form, memo) { latent.collapse(form, value_host(scope), memo) },
+    call: fn(callee, args, span, memo) {
+      call_form(scope, callee, args, span, memo)
+    },
+    data: fn(value, span, memo) {
+      latent.argument_latent(value, span, latent_resolver(scope), memo)
+      |> pair.map_first(latent_form)
     },
   )
+}
+
+// Whether `part` of the type of the expression written at `span` is proven to
+// hold no function on every target that compiles it, read once per span and
+// part.
+fn proven_free(
+  scope: ValueScope,
+  span: Span,
+  part: latent.TypePart,
+  memo: Memo,
+) -> #(Bool, Memo) {
+  use <- bool.guard(when: span.start < 0, return: #(False, memo))
+  let key = #(span.start, span.end, part)
+  case dict.get(memo.shapes, key) {
+    Ok(shape) -> #(shape == typedefs.NoArrows, memo)
+    Error(Nil) -> {
+      let shape =
+        latent.joined_shape(
+          typeinfo.types_at(scope.reading, span.start, span.end),
+          part,
+          scope.registry.shapes,
+        )
+      #(
+        shape == typedefs.NoArrows,
+        Memo(..memo, shapes: dict.insert(memo.shapes, key, shape)),
+      )
+    }
+  }
 }
 
 // A closure's value: its summary, read once per place and the enclosing
@@ -10707,16 +9826,11 @@ fn closure_form(
           )
         let frame =
           ClosureFrame(params:, site:, captures:, ambient:, ambient_binders:)
+        let function =
+          Function(Span(0, 0), "<closure>", Private, [], None, body)
         let #(calls, memo) =
           collect_effects(
-            Function(
-              location: Span(0, 0),
-              name: "<closure>",
-              publicity: Private,
-              parameters: [],
-              return: None,
-              body:,
-            ),
+            function,
             scope.function_map,
             scope.context,
             scope.knowledge_base,
@@ -10738,10 +9852,7 @@ fn closure_form(
           ValueScope(
             ..scope,
             bounds:,
-            lexicon: frame_lexicon(
-              Function(Span(0, 0), "<closure>", Private, [], None, body),
-              frame,
-            ),
+            lexicon: frame_lexicon(function, frame),
             operators: ambient,
           )
         let #(result, memo) = case
@@ -10752,33 +9863,27 @@ fn closure_form(
             body_imports(scope.context, scope.knowledge_base),
           )
         {
-          Some(tail) -> value_form(inner, tail.value, memo)
+          Some(tail) -> value_form(inner, tail.value, tail.span, memo)
           None -> #(latent.Unknown(None), memo)
         }
-        let memo =
-          flow.spend(
-            memo,
-            list.length(calls) + flow.size(result),
-            summaries_access(),
-          )
-        #(flow.Entry([], latent.Summary(parameters, cost, result)), memo)
+        spent_entry([], calls, latent.Summary(parameters, cost, result), memo)
       },
       pending: flow.Entry(
         [],
         latent.Summary(parameters, effect_term.pure(), latent.Pending),
       ),
-      widened: fn(_) {
+      widened: fn(why) {
         flow.Entry(
           [],
           latent.Summary(
             parameters,
             effect_term.unknown(),
-            latent.Unknown(None),
+            latent.Unknown(Some(WidenedSummary(why))),
           ),
         )
       },
       keeps_members: True,
-      settled_answers: True,
+      member: fn(_, _, own) { own },
     )
   let #(read, memo) =
     flow.summary(
@@ -10790,71 +9895,160 @@ fn closure_form(
   #(latent.Closure(site, read.entry.summary), memo)
 }
 
-// A capture's value: the closure of one parameter that evaluates the arguments
-// it fixes and calls its target with them, at each application.
+// A capture's value: the closure of one parameter that, at each application,
+// evaluates the arguments it fixes and calls its target with them and its
+// parameter at the hole — the call resolved as that call is wherever it is
+// written. A target nothing names reads `[Unknown]`.
 fn capture_form(
   scope: ValueScope,
   value: types.ArgumentValue,
   memo: Memo,
 ) -> #(latent.Form, Memo) {
-  let hole = latent.capture_hole
-  let #(operator, memo) =
-    capture_operator(
-      value,
-      [0],
-      scope.context,
-      scope.function_map,
-      scope.knowledge_base,
-      scope.visited,
-      scope.registry,
-      scope.reading,
-      scope.operators,
-      scope.lexicon.binders,
-      set.new(),
-      scope.cache,
-      build_lift_operator_arg(
-        scope.context,
-        scope.function_map,
-        scope.knowledge_base,
-        scope.visited,
-        scope.registry,
-        scope.reading,
-        scope.operators,
-        scope.lexicon.binders,
-        set.new(),
-        scope.cache,
-      ),
+  case value {
+    types.Capture(span:, target:, evaluated:, captures:, ..) -> {
+      let hole = latent.capture_hole
+      let inner =
+        ValueScope(
+          ..scope,
+          bounds: [ParamBound(hole, TVar(hole))],
+          lexicon: Lexicon(
+            binders: dict.from_list([#(hole, span.start)]),
+            own: set.from_list([hole]),
+          ),
+        )
+      let args = latent.capture_arguments(value)
+      let #(called, memo) = captured_call(inner, target, span, args, memo)
+      let #(evaluation, memo) =
+        capture_evaluation(scope, captures, evaluated, memo)
+      let #(result, memo) = case target {
+        types.FunctionRef(name:) ->
+          latent.call_carries(name, args, latent_resolver(inner), memo)
+          |> pair.map_first(fn(carried) {
+            option.map(carried, latent_form)
+            |> option.unwrap(latent.Unknown(None))
+          })
+        _ -> #(latent.Unknown(None), memo)
+      }
+      #(
+        latent.Closure(
+          span.start,
+          latent.Summary(
+            [
+              latent.Parameter(
+                var: hole,
+                name: hole,
+                position: 0,
+                positions: [],
+                unbound: effect_term.pure(),
+              ),
+            ],
+            effect_term.normalize(TUnion([evaluation, called])),
+            result,
+          ),
+        ),
+        memo,
+      )
+    }
+    _ -> #(latent.Unknown(None), memo)
+  }
+}
+
+// What evaluating the arguments a capture fixes costs.
+fn capture_evaluation(
+  scope: ValueScope,
+  captures: List(types.Captured),
+  evaluated: List(glance.Expression),
+  memo: Memo,
+) -> #(EffectTerm, Memo) {
+  use <- bool.guard(evaluated == [], #(effect_term.pure(), memo))
+  let #(fixed, memo) =
+    closure_form(
+      scope,
+      [],
+      captures,
+      list.map(evaluated, glance.Expression),
       memo,
     )
-  let site = case value {
-    types.Capture(span:, ..) -> span.start
-    _ -> -1
+  case fixed {
+    latent.Closure(summary:, ..) -> #(summary.cost, memo)
+    _ -> #(effect_term.unknown(), memo)
   }
-  let cost = case operator {
-    Ok(types.TAbs(binder, body)) ->
-      effect_term.subst(body, dict.from_list([#(binder, TVar(hole))]))
-    Ok(other) -> other
-    Error(Nil) -> effect_term.unknown()
+}
+
+// What a value carries, as a form.
+fn latent_form(carried: latent.Latent) -> latent.Form {
+  case carried {
+    latent.FunctionFree -> latent.Free
+    latent.Carries(term:) -> latent.Bounded(term)
   }
-  #(
-    latent.Closure(
-      site,
-      latent.Summary(
-        [
-          latent.Parameter(
-            var: hole,
-            name: hole,
-            position: 0,
-            positions: [],
-            unbound: effect_term.pure(),
-          ),
-        ],
-        cost,
-        latent.Unknown(None),
-      ),
-    ),
-    memo,
-  )
+}
+
+// The one call a capture makes, with its parameter at the hole: a reference
+// through its knowledge-base entry, the module's own function through its
+// summary, never by walking the target's body again.
+fn captured_call(
+  inner: ValueScope,
+  target: types.ArgumentValue,
+  span: Span,
+  args: List(types.CallArgument),
+  memo: Memo,
+) -> #(EffectTerm, Memo) {
+  let call_args = dict.from_list([#(extract.span_key(span), args)])
+  case target {
+    types.FunctionRef(name:) -> {
+      let looked_up = lookup_parts(inner.knowledge_base, name, NoKnownEffects)
+      let #(concrete, _fallback, charges, memo) =
+        substitute_at_call_site(
+          types.ResolvedCall(name:, span:),
+          looked_up.term,
+          looked_up.fallback,
+          call_args,
+          dict.new(),
+          inner,
+          memo,
+        )
+      #(
+        effect_term.normalize(TUnion([concrete, union_of_charges(charges)])),
+        memo,
+      )
+    }
+    types.LocalRef(name:, scope: types.ModuleDefinition) ->
+      case dict.has_key(inner.function_map, name) {
+        False -> #(effect_term.unknown(), memo)
+        True -> {
+          let local_call =
+            types.LocalCall(
+              function: name,
+              span:,
+              scope: types.ModuleDefinition,
+            )
+          let #(recursive, memo) =
+            resolve_unknown_local(
+              local_call,
+              args,
+              inner.visited,
+              inner.function_map,
+              inner.context,
+              inner.knowledge_base,
+              inner.registry,
+              inner.reading,
+              inner.cache,
+              memo,
+            )
+          let #(collected, memo) =
+            substitute_local_call_effects(
+              recursive,
+              local_call,
+              call_args,
+              dict.new(),
+              inner,
+              memo,
+            )
+          #(union_of(collected), memo)
+        }
+      }
+    _ -> #(effect_term.unknown(), memo)
+  }
 }
 
 // What a call to `callee` hands back: a module function's summary result with
@@ -10864,6 +10058,7 @@ fn call_form(
   scope: ValueScope,
   callee: QualifiedName,
   args: List(types.CallArgument),
+  span: Span,
   memo: Memo,
 ) -> #(latent.Form, Memo) {
   let local = case
@@ -10885,30 +10080,24 @@ fn call_form(
           scope.cache.fn_alias_types,
         )
         |> signatures.lookup(QualifiedName("", callee.function))
-      let #(bindings, memo) =
-        list.fold(
-          read.entry.summary.params,
-          #(latent.empty_bindings(), memo),
-          fn(acc, param) {
-            let #(bindings, memo) = acc
-            let #(form, memo) = case
-              match_argument(signature, param.name, args).1
-            {
-              Some(arg) -> value_form(scope, arg.value, memo)
-              None -> #(latent.Unknown(None), memo)
-            }
-            let #(term, memo) =
-              latent.print(form, param.positions, value_host(scope), memo)
-            #(
-              latent.Bindings(
-                forms: dict.insert(bindings.forms, param.var, form),
-                terms: dict.insert(bindings.terms, param.var, term),
-              ),
-              memo,
-            )
-          },
+      let #(memo, forms) =
+        list.map_fold(read.entry.summary.params, memo, fn(memo, param) {
+          let #(form, memo) = case
+            match_argument(signature, param.name, args).1
+          {
+            Some(arg) -> value_form(scope, arg.value, arg.span, memo)
+            None -> #(latent.Unknown(None), memo)
+          }
+          #(memo, #(param.position, form))
+        })
+      let #(_, result, memo) =
+        latent.apply(
+          latent.Closure(-1, read.entry.summary),
+          slots(forms, latent.Unknown(None)),
+          value_host(scope),
+          memo,
         )
-      #(latent.substitute(read.entry.summary.result, bindings), memo)
+      #(result, memo)
     }
     #(None, memo) -> {
       let #(resolved, memo) =
@@ -10926,31 +10115,95 @@ fn call_form(
           scope.cache,
           memo,
         )
-      case resolved {
-        Ok(#(operator, origin)) -> #(
-          latent.Views(Some(operator_form(operator)), None, origin),
+      let #(carried, memo) =
+        latent.call_carries(callee, args, latent_resolver(scope), memo)
+      let carried = option.map(carried, latent_form)
+      case resolved, carried {
+        Ok(#(operator, origin)), _ -> {
+          let #(placement, arity) = returned_shape(scope, callee, span)
+          #(
+            latent.Views(
+              operator_form(operator, placement, arity),
+              carried,
+              origin,
+            ),
+            memo,
+          )
+        }
+        Error(Nil), Some(carried) -> #(
+          latent.Views(None, Some(carried), None),
           memo,
         )
-        Error(Nil) -> #(latent.Unknown(Some(UntraceableProducer)), memo)
+        Error(Nil), None -> traced_result(scope, callee, args, memo)
       }
     }
   }
 }
 
+// What a call no line describes holds where its provenance traces it: the
+// value it was traced to, else `[Unknown]`.
+fn traced_result(
+  scope: ValueScope,
+  callee: QualifiedName,
+  args: List(types.CallArgument),
+  memo: Memo,
+) -> #(latent.Form, Memo) {
+  case latent_resolver(scope).ground(types.CallResult(callee, args)) {
+    latent.GroundedValue(value: traced) ->
+      value_form(scope, traced, extract.no_site, memo)
+    latent.GroundedFunction | latent.GroundedLatent(..) | latent.Ungrounded -> #(
+      latent.Unknown(Some(UntraceableProducer)),
+      memo,
+    )
+  }
+}
+
 // A returned operator a line states, as the callable it describes: one
-// application costs its body, and what that returns is not described.
-fn operator_form(operator: EffectTerm) -> latent.Form {
-  let #(binders, body) = peel_abstractions(operator, [])
+// application costs its body, and what that returns is not described. Its
+// binders sit at the callback positions `placement` gives, in order, or at
+// every position in order where there are as many binders as the returned
+// function takes parameters, `arity`, and the positions do not hold them or
+// are undecided, a closure of the written site; where the evidence is
+// otherwise undecided or absent, at the first positions, applying only where
+// as many arguments as binders are given.
+fn operator_form(
+  operator: EffectTerm,
+  placement: Option(signatures.Placement),
+  arity: Option(Int),
+) -> Option(latent.Form) {
+  let #(spellings, body) = peel_abstractions(operator, [])
+  let #(binders, body) = distinct_binders(spellings, body)
+  let in_order = list.index_map(binders, fn(binder, index) { #(binder, index) })
+  let every_parameter = arity == Some(list.length(binders))
+  let site = case every_parameter {
+    True -> latent.written_site
+    False -> -1
+  }
+  let placed = case binders, placement {
+    [], _ -> Ok(#(-1, []))
+    _, Some(signatures.Placed(positions)) ->
+      case list.strict_zip(binders, positions), every_parameter {
+        Ok(zipped), _ -> Ok(#(site, zipped))
+        Error(Nil), True -> Ok(#(site, in_order))
+        Error(Nil), False -> Error(Nil)
+      }
+    _, Some(signatures.Undecided) if every_parameter ->
+      Ok(#(latent.written_site, in_order))
+    _, None | _, Some(signatures.Undecided) ->
+      Ok(#(latent.unplaced_site, in_order))
+  }
+  use #(site, parameters) <- option.map(option.from_result(placed))
   latent.Closure(
-    -1,
+    site,
     latent.Summary(
-      list.index_map(binders, fn(binder, position) {
+      list.map(parameters, fn(parameter) {
+        let #(#(spelling, var), position) = parameter
         latent.Parameter(
-          var: binder,
-          name: binder,
+          var:,
+          name: spelling,
           position:,
           positions: [],
-          unbound: TVar(binder),
+          unbound: TVar(spelling),
         )
       }),
       body,
@@ -10959,25 +10212,519 @@ fn operator_form(operator: EffectTerm) -> latent.Form {
   )
 }
 
+// Each binder of an operator's spine beside its spelling and an identity of
+// its own, and the body with each spelling read as the last binder spelling
+// it.
+fn distinct_binders(
+  spellings: List(String),
+  body: EffectTerm,
+) -> #(List(#(String, String)), EffectTerm) {
+  let avoid = set.union(effect_term.free_vars(body), set.from_list(spellings))
+  let #(_, binders) =
+    list.map_fold(spellings, avoid, fn(avoid, spelling) {
+      let var = effect_term.fresh(spelling, avoid)
+      #(set.insert(avoid, var), #(spelling, var))
+    })
+  let renamed =
+    list.fold(binders, dict.new(), fn(acc, binder) {
+      dict.insert(acc, binder.0, TVar(binder.1))
+    })
+  #(binders, effect_term.subst(body, renamed))
+}
+
+// Each entry's value at its position, a position no entry names holding
+// `gap`.
+fn slots(entries: List(#(Int, a)), gap: a) -> List(a) {
+  let count =
+    list.fold(entries, 0, fn(count, entry) { int.max(count, entry.0 + 1) })
+  list.map(positions_up_to(count), fn(position) {
+    list.key_find(entries, position) |> result.unwrap(gap)
+  })
+}
+
+// What the function `callee`'s call at `span` returns says of itself, read
+// from its written return type and the type every target inferred for the
+// call. Where its callbacks sit: the written reading where the inferred one
+// is not a complete reading that disagrees, the inferred reading where the
+// written one is missing or undecided, and `None` where neither says. How
+// many parameters it takes: what the two agree on, or the one of them that
+// says.
+fn returned_shape(
+  scope: ValueScope,
+  callee: QualifiedName,
+  span: Span,
+) -> #(Option(signatures.Placement), Option(Int)) {
+  let key = producer_key(callee, scope.context)
+  let typed = typeinfo.types_at(scope.reading, span.start, span.end)
+  let placement = case
+    signatures.lookup_returned(scope.registry, key),
+    typed_placement(typed)
+  {
+    Some(signatures.Placed(written)), Some(signatures.Placed(typed))
+      if written != typed
+    -> Some(signatures.Undecided)
+    Some(signatures.Placed(_) as written), _ -> Some(written)
+    _, Some(signatures.Placed(_) as typed) -> Some(typed)
+    None, None -> None
+    Some(signatures.Undecided), _ | None, Some(signatures.Undecided) ->
+      Some(signatures.Undecided)
+  }
+  #(
+    placement,
+    agreed_arity(
+      types_arity(typed),
+      signatures.lookup_returned_arity(scope.registry, key),
+    ),
+  )
+}
+
+// What every target's type for the expression written at `span` says of how
+// many parameters the function it evaluates to takes.
+pub type TypedArity {
+  // Every target reading it gave a function taking `arity` parameters.
+  TypedArity(arity: Int)
+  // No target reading it gave a function.
+  NoTypedArity
+  // Two targets gave functions taking different counts, or one gave a
+  // function and another none.
+  DisputedArity
+}
+
+pub fn typed_arity(reading: typeinfo.ModuleReading, span: Span) -> TypedArity {
+  types_arity(typeinfo.types_at(reading, span.start, span.end))
+}
+
+// What every target's type for one definition or expression says of how many
+// parameters the function it gives takes.
+fn types_arity(read: List(Option(girard.Type))) -> TypedArity {
+  let read =
+    read
+    |> list.map(fn(read) {
+      case read {
+        Some(girard.Fn(arguments:, ..)) -> Ok(list.length(arguments))
+        Some(girard.Named(..))
+        | Some(girard.Tuple(..))
+        | Some(girard.Var(..))
+        | None -> Error(Nil)
+      }
+    })
+    |> list.unique
+  case read {
+    [Ok(arity)] -> TypedArity(arity)
+    [] | [Error(Nil)] -> NoTypedArity
+    [_, _, ..] -> DisputedArity
+  }
+}
+
+// The count a typed reading and a written one give together: the typed
+// count where the written one agrees or is missing, the written one where no
+// target gave a function, and `None` where the two disagree or the targets
+// dispute it.
+pub fn agreed_arity(typed: TypedArity, written: Option(Int)) -> Option(Int) {
+  case typed, written {
+    TypedArity(typed), Some(written) if typed != written -> None
+    TypedArity(arity), _ -> Some(arity)
+    NoTypedArity, written -> written
+    DisputedArity, _ -> None
+  }
+}
+
+// The callback positions of the function a call returns, from the type every
+// target reading the call gave it: undecided where one gave a function and
+// another none or a different one, `None` where none gave a function.
+fn typed_placement(
+  read: List(Option(girard.Type)),
+) -> Option(signatures.Placement) {
+  let read =
+    read
+    |> list.map(fn(read) {
+      case read {
+        Some(girard.Fn(arguments:, ..)) -> Ok(function_positions(arguments))
+        Some(girard.Named(..))
+        | Some(girard.Tuple(..))
+        | Some(girard.Var(..))
+        | None -> Error(Nil)
+      }
+    })
+    |> list.unique
+  case read {
+    [Ok(positions)] -> Some(signatures.Placed(positions))
+    [] | [Error(Nil)] -> None
+    _ -> Some(signatures.Undecided)
+  }
+}
+
+// The positions of `arguments` whose type is a function.
+fn function_positions(arguments: List(girard.Type)) -> List(Int) {
+  list.index_map(arguments, fn(argument, index) { #(argument, index) })
+  |> list.filter_map(fn(entry) {
+    case entry.0 {
+      girard.Fn(..) -> Ok(entry.1)
+      girard.Named(..) | girard.Tuple(..) | girard.Var(..) -> Error(Nil)
+    }
+  })
+}
+
+// The reader of data values over a value scope: what a parameter's bound,
+// a traced receiver or a call's provenance says, and every function value in
+// the data read through its summary.
+fn latent_resolver(values: ValueScope) -> latent.Resolver(Memo) {
+  latent.Resolver(
+    types_at: fn(span: Span) {
+      typeinfo.types_at(values.reading, span.start, span.end)
+    },
+    shapes: values.registry.shapes,
+    shape_memo: fn(memo: Memo) { memo.shapes },
+    with_shape_memo: fn(memo: Memo, shapes) { Memo(..memo, shapes:) },
+    lift_operator: fn(value, positions, memo) {
+      print_value(values, value, extract.no_site, positions, memo)
+    },
+    ground: ground_value(
+      _,
+      values.context,
+      values.function_map,
+      values.knowledge_base,
+      values.registry,
+      values.bounds,
+      values.lexicon,
+    ),
+    callable: fn(value, span, positions, result_free, memo) {
+      callable_value(values, value, span, positions, result_free, memo)
+    },
+    contract: fn(name, memo) {
+      cached_contract(values.knowledge_base, values.registry, name, memo)
+    },
+    match: fn(callee, name, args) {
+      match_argument(
+        signatures.lookup_callbacks(values.registry, callee),
+        name,
+        args,
+      ).1
+    },
+    constant: fn(name) {
+      effects.catalog_constant(values.knowledge_base, name)
+      |> option.map(latent.Carries)
+    },
+  )
+}
+
+// What a function value costs when a callee runs it, its parameters receiving
+// `positions`, and what its result carries: a parameter by its bound, a traced
+// receiver by what it was traced to, a function value by its summary applied,
+// and a constructor as the record it builds. Its result carries nothing where
+// its return type is proven to hold no function.
+fn callable_value(
+  values: ValueScope,
+  value: types.ArgumentValue,
+  span: Span,
+  positions: Option(List(latent.Latent)),
+  result_free: Bool,
+  memo: Memo,
+) -> #(latent.Callback, Memo) {
+  let unknown_result = case result_free {
+    True -> latent.FunctionFree
+    False -> latent.unknown()
+  }
+  case value {
+    types.LocalRef(..) | types.ReceiverPath(..) -> {
+      let resolver = latent_resolver(values)
+      case resolver.ground(value) {
+        latent.GroundedValue(value: traced) ->
+          latent.callable(traced, span, positions, resolver, memo)
+        latent.GroundedFunction ->
+          applied_callable(values, value, span, positions, result_free, memo)
+        latent.GroundedLatent(latent:) -> #(
+          latent.Callback(cost: latent.to_term(latent), result: unknown_result),
+          memo,
+        )
+        latent.Ungrounded -> #(
+          latent.Callback(cost: effect_term.unknown(), result: latent.unknown()),
+          memo,
+        )
+      }
+    }
+    types.FunctionRef(..)
+    | types.Closure(..)
+    | types.Capture(..)
+    | types.ReturnedOperator(..)
+    | types.CallResult(..) ->
+      applied_callable(values, value, span, positions, result_free, memo)
+    types.ConstructorRef -> #(
+      latent.Callback(
+        cost: effect_term.pure(),
+        result: case result_free, positions {
+          True, _ -> latent.FunctionFree
+          False, Some(latents) ->
+            list.fold(latents, latent.FunctionFree, fn(acc, one) {
+              latent.Carries(
+                effect_term.normalize(
+                  TUnion([latent.to_term(acc), latent.to_term(one)]),
+                ),
+              )
+            })
+          False, None -> latent.unknown()
+        },
+      ),
+      memo,
+    )
+    types.Choice(..)
+    | types.Composite(..)
+    | types.Constructed(..)
+    | types.Updated(..)
+    | types.OtherExpression -> #(
+      latent.Callback(cost: effect_term.unknown(), result: latent.unknown()),
+      memo,
+    )
+  }
+}
+
+// A function value's summary applied to what its parameters receive.
+fn applied_callable(
+  values: ValueScope,
+  value: types.ArgumentValue,
+  span: Span,
+  positions: Option(List(latent.Latent)),
+  result_free: Bool,
+  memo: Memo,
+) -> #(latent.Callback, Memo) {
+  let #(form, memo) = value_form(values, value, span, memo)
+  let args =
+    option.unwrap(positions, [])
+    |> list.map(latent_form)
+  let host = value_host(values)
+  let #(cost, result, memo) = latent.apply(form, args, host, memo)
+  case result_free {
+    True -> #(latent.Callback(cost:, result: latent.FunctionFree), memo)
+    False -> {
+      let #(carried, memo) = latent.deep(result, host, memo)
+      #(latent.Callback(cost:, result: latent.Carries(carried)), memo)
+    }
+  }
+}
+
+// A function value as the operator a term states it by, over `positions`: a
+// reference, a closure, a capture, a choice or a call's result by its summary;
+// anything else by its flat effect.
+fn print_value(
+  values: ValueScope,
+  value: types.ArgumentValue,
+  span: Span,
+  positions: List(Int),
+  memo: Memo,
+) -> #(EffectTerm, Memo) {
+  case value {
+    types.FunctionRef(..)
+    | types.Closure(..)
+    | types.Capture(..)
+    | types.Choice(..)
+    | types.ReturnedOperator(..)
+    | types.CallResult(..)
+    | types.LocalRef(scope: types.ModuleDefinition, ..) -> {
+      let #(form, memo) = value_form(values, value, span, memo)
+      latent.print(form, positions, value_host(values), memo)
+    }
+    types.LocalRef(..)
+    | types.ConstructorRef
+    | types.ReceiverPath(..)
+    | types.Constructed(..)
+    | types.Updated(..)
+    | types.Composite(..)
+    | types.OtherExpression -> #(flat_effect(values, value), memo)
+  }
+}
+
+// What an argument costs where nothing lifts it: a reference by its declared
+// effect, a parameter by its bound, a constructor as nothing, anything else
+// `[Unknown]`.
+fn flat_effect(values: ValueScope, value: types.ArgumentValue) -> EffectTerm {
+  resolve_argument_effects(
+    value,
+    values.knowledge_base,
+    values.bounds,
+    values.lexicon,
+  )
+}
+
+// What a function value bound to a first-order parameter costs when called: a
+// closure, capture or the module's own function by its summary, every
+// callback it binds discharged; anything else by its flat effect.
+fn first_order_term(
+  values: ValueScope,
+  arg: types.CallArgument,
+  memo: Memo,
+) -> #(EffectTerm, Memo) {
+  case arg.value {
+    types.Closure(..)
+    | types.Capture(..)
+    | types.LocalRef(scope: types.ModuleDefinition, ..) -> {
+      let #(operator, memo) = print_value(values, arg.value, arg.span, [], memo)
+      #(discharge_operator(operator), memo)
+    }
+    _ -> #(flat_effect(values, arg.value), memo)
+  }
+}
+
+// What the callback argument at a position among `args` costs where an
+// operator applies it over its nested positions; `[Unknown]` where the call
+// passes none there.
+fn callback_at(
+  values: ValueScope,
+  args: List(types.CallArgument),
+) -> fn(Int, List(Int), Memo) -> #(EffectTerm, Memo) {
+  fn(position, nested, memo) {
+    case list.find(args, fn(arg) { arg.position == position }) {
+      Ok(arg) -> callback_argument(values, arg, nested, memo)
+      Error(Nil) -> #(effect_term.unknown(), memo)
+    }
+  }
+}
+
+// A callback argument where an operator applies it: a closure, a choice or a
+// call's result by its summary over `nested`, anything else by its flat
+// effect.
+fn callback_argument(
+  values: ValueScope,
+  arg: types.CallArgument,
+  nested: List(Int),
+  memo: Memo,
+) -> #(EffectTerm, Memo) {
+  let #(form, memo) = argument_form(values, arg, memo)
+  latent.print(form, nested, value_host(values), memo)
+}
+
+// A call argument as the value a summary's parameter receives: a closure,
+// capture, the module's own function, a choice or a call's result by its
+// summary, anything else by its flat effect.
+fn argument_form(
+  values: ValueScope,
+  arg: types.CallArgument,
+  memo: Memo,
+) -> #(latent.Form, Memo) {
+  case arg.value {
+    types.Closure(..)
+    | types.Capture(..)
+    | types.LocalRef(scope: types.ModuleDefinition, ..)
+    | types.Choice(..)
+    | types.ReturnedOperator(..)
+    | types.CallResult(..) -> value_form(values, arg.value, arg.span, memo)
+    types.FunctionRef(..)
+    | types.LocalRef(..)
+    | types.ConstructorRef
+    | types.ReceiverPath(..)
+    | types.Constructed(..)
+    | types.Updated(..)
+    | types.Composite(..)
+    | types.OtherExpression -> #(
+      latent.Bounded(flat_effect(values, arg.value)),
+      memo,
+    )
+  }
+}
+
+// An operator applied, curried, to the argument at each of its callback
+// positions in order, each read by `argument` over that callback's own callback
+// positions.
+fn applied_operator(
+  operator: EffectTerm,
+  shape: List(#(Int, List(Int))),
+  argument: fn(Int, List(Int), Memo) -> #(EffectTerm, Memo),
+  memo: Memo,
+) -> #(EffectTerm, Memo) {
+  list.fold(shape, #(operator, memo), fn(acc, entry) {
+    let #(term, memo) = acc
+    let #(position, nested) = entry
+    let #(argument, memo) = argument(position, nested, memo)
+    #(types.TApp(term, argument), memo)
+  })
+}
+
+// A call's arguments as the values a summary's parameters receive, by
+// position: a liftable function value by its summary, anything else by its
+// flat effect, a position the call leaves out `[Unknown]`.
+fn argument_forms(
+  values: ValueScope,
+  args: List(types.CallArgument),
+  memo: Memo,
+) -> #(List(latent.Form), Memo) {
+  list.map(args, fn(arg) { #(arg.position, Some(arg)) })
+  |> slots(None)
+  |> list.map_fold(memo, fn(memo, arg) {
+    case arg {
+      None -> #(memo, latent.Unknown(None))
+      Some(arg) -> argument_form(values, arg, memo) |> pair.swap
+    }
+  })
+  |> pair.swap
+}
+
+// What a let-bound closure's call adds to its binding-site walk: the closure
+// applied to the call's arguments, over the part of its cost that names one of
+// its parameters. The rest of the cost is charged where the closure is written.
+// A summary that widened is `[Unknown]` with its reason.
+fn invoked_parameter_effect(
+  values: ValueScope,
+  closure: latent.Form,
+  args: List(types.CallArgument),
+  memo: Memo,
+) -> #(EffectTerm, Option(UnknownReason), Memo) {
+  case closure {
+    latent.Closure(site:, summary:) -> {
+      let widened = widened_reason(summary.result)
+      use <- bool.guard(when: option.is_some(widened), return: #(
+        effect_term.unknown(),
+        widened,
+        memo,
+      ))
+      let params =
+        set.from_list(list.map(summary.params, fn(param) { param.var }))
+      let through =
+        case effect_term.normalize(summary.cost) {
+          TUnion(members) -> members
+          member -> [member]
+        }
+        |> list.filter(fn(member) {
+          !set.is_disjoint(effect_term.free_vars(member), params)
+        })
+      let #(args, memo) = argument_forms(values, args, memo)
+      let #(effect, _result, memo) =
+        latent.apply(
+          latent.Closure(
+            site,
+            latent.Summary(
+              ..summary,
+              cost: TUnion(through),
+              result: latent.Free,
+            ),
+          ),
+          args,
+          value_host(values),
+          memo,
+        )
+      #(effect, None, memo)
+    }
+    latent.Free
+    | latent.Never
+    | latent.Pending
+    | latent.Ref(..)
+    | latent.Alt(_)
+    | latent.Views(..)
+    | latent.Bounded(_)
+    | latent.Unknown(_)
+    | latent.Var(_)
+    | latent.Applied(..) -> #(effect_term.unknown(), None, memo)
+  }
+}
+
 // What the language reads from the module: named functions by their summary or
 // their line, and the parameters in scope by their bounds.
 fn value_host(scope: ValueScope) -> latent.Host(Memo) {
   latent.Host(
-    apply_ref: fn(name, _target, args, memo) {
-      let #(operator, memo) =
-        print_ref(scope, name, positions_up_to(list.length(args)), memo)
-      let #(cost, memo) =
-        list.fold(args, #(operator, memo), fn(acc, arg) {
-          let #(term, memo) = acc
-          let #(printed, memo) = latent.print(arg, [], value_host(scope), memo)
-          #(types.TApp(term, printed), memo)
-        })
-      #(effect_term.normalize(cost), latent.Unknown(None), memo)
+    apply_ref: fn(form, args, memo) { applied_ref(scope, form, args, memo) },
+    deep_ref: fn(form, memo) { deep_ref(scope, form, memo) },
+    summary_ref: fn(name, free_result, memo) {
+      ref_summary(scope, name, free_result, memo)
     },
-    deep_ref: fn(name, _target, memo) {
-      let #(operator, memo) = print_ref(scope, name, [], memo)
-      #(effect_term.close(discharge_operator(operator)), memo)
-    },
+    summary_var: var_summary(scope, _),
     print_ref: fn(name, _target, positions, memo) {
       print_ref(scope, name, positions, memo)
     },
@@ -10985,18 +10732,22 @@ fn value_host(scope: ValueScope) -> latent.Host(Memo) {
       case dict.get(scope.operators, name) {
         Error(Nil) -> #(var_term(scope, name), memo)
         Ok(shape) ->
-          list.fold(shape, #(var_term(scope, name), memo), fn(acc, entry) {
-            let #(term, memo) = acc
-            let #(position, nested) = entry
-            let #(printed, memo) = case list.drop(args, position) {
-              [arg, ..] -> latent.print(arg, nested, value_host(scope), memo)
-              [] -> #(effect_term.unknown(), memo)
-            }
-            #(types.TApp(term, printed), memo)
-          })
+          applied_operator(
+            var_term(scope, name),
+            shape,
+            fn(position, nested, memo) {
+              case list.drop(args, position) {
+                [arg, ..] -> latent.print(arg, nested, value_host(scope), memo)
+                [] -> #(effect_term.unknown(), memo)
+              }
+            },
+            memo,
+          )
       }
     },
     var_term: var_term(scope, _),
+    spend: fn(memo, units) { flow.spend(memo, units, summaries_access()) },
+    exhausted: flow.exhausted(_, summaries_access()),
     deep_var: fn(name) {
       effect_term.normalize(
         TUnion([var_term(scope, name), effect_term.unknown()]),
@@ -11012,16 +10763,27 @@ fn var_term(scope: ValueScope, name: String) -> EffectTerm {
   }
 }
 
-// A named function as an operator over its callback slots, the ones the use
-// site supplies: a module function by its summary's cost, a name a line
-// answers for by its declared term.
-fn print_ref(
+// What a named function is read from: the module's own Gleam function, where
+// no declaration answers for its callers, by its summary and its callback
+// slots; any other by the term its line declares and the callback slots that
+// line binds.
+type RefReading {
+  Summarized(summary: latent.Summary, slots: List(signatures.CallbackSlot))
+  Declared(term: EffectTerm, slots: List(signatures.CallbackSlot))
+}
+
+fn ref_reading(
   scope: ValueScope,
   name: QualifiedName,
-  positions: List(Int),
   memo: Memo,
-) -> #(EffectTerm, Memo) {
-  let local = case
+) -> #(RefReading, Memo) {
+  let declared = fn(slots) {
+    Declared(
+      effects.declared_effects(scope.knowledge_base, name),
+      slots(value_channel_bound_names(scope.knowledge_base, name)),
+    )
+  }
+  case
     name.module == scope.context.module_path,
     dict.get(scope.function_map, name.function)
   {
@@ -11037,60 +10799,170 @@ fn print_ref(
           scope.cache,
           memo,
         )
-      case declares {
+      let #(read, memo) = case declares {
         True -> #(None, memo)
         False -> function_summary(scope, name.function, memo)
       }
-    }
-    _, _ -> #(None, memo)
-  }
-  case local, dict.get(scope.function_map, name.function) {
-    #(Some(read), memo), Ok(definition) -> {
-      let renamed =
-        list.map(read.entry.summary.params, fn(param) {
-          #(param.var, TVar(param.name))
-        })
-        |> dict.from_list
-      #(
-        abstract_over_slots(
-          signatures.supplied_slots(
+      case read {
+        Some(read) -> #(
+          Summarized(
+            read.entry.summary,
             cached_callback_slots(definition.definition, scope.cache),
-            positions,
           ),
-          effect_term.normalize(effect_term.subst(
-            read.entry.summary.cost,
-            renamed,
+          memo,
+        )
+        None -> #(
+          declared(signatures.function_callback_slots(
+            definition.definition,
+            scope.cache.fn_alias_types,
+            _,
           )),
+          memo,
+        )
+      }
+    }
+    _, _ -> #(
+      declared(signatures.callback_slots(scope.registry, name, _)),
+      memo,
+    )
+  }
+}
+
+// A named function's summary: its own, or its line's term over the callback
+// slots the line binds, each read as its argument's cost, with a result that
+// holds no function where its type proves so and is unknown otherwise.
+fn ref_summary(
+  scope: ValueScope,
+  name: QualifiedName,
+  free_result: Bool,
+  memo: Memo,
+) -> #(latent.Summary, Memo) {
+  let #(reading, memo) = ref_reading(scope, name, memo)
+  case reading {
+    Summarized(summary:, ..) -> #(summary, memo)
+    Declared(term:, slots:) -> {
+      let params = slot_parameters(slots, dict.new())
+      let renamed =
+        list.map(params, fn(param) { #(param.name, TVar(param.var)) })
+        |> dict.from_list
+      let result = case free_result {
+        True -> latent.Free
+        False -> latent.Unknown(None)
+      }
+      #(
+        latent.Summary(
+          params:,
+          cost: effect_term.normalize(effect_term.subst(term, renamed)),
+          result:,
         ),
         memo,
       )
     }
-    #(_, memo), Ok(definition) if name.module == scope.context.module_path -> #(
-      signatures.function_callback_slots(
-        definition.definition,
-        scope.cache.fn_alias_types,
-        value_channel_bound_names(scope.knowledge_base, name),
+  }
+}
+
+// A parameter as a summary: called with each callback its operator shape
+// reads, at what calling the parameter costs, returning what is not known.
+fn var_summary(scope: ValueScope, name: String) -> latent.Summary {
+  let params =
+    dict.get(scope.operators, name)
+    |> result.unwrap([])
+    |> list.map(fn(entry) {
+      latent.Parameter(
+        var: name <> "$" <> int.to_string(entry.0),
+        name: "f",
+        position: entry.0,
+        positions: entry.1,
+        unbound: effect_term.unknown(),
       )
-        |> signatures.supplied_slots(positions)
-        |> abstract_over_slots(effects.declared_effects(
-          scope.knowledge_base,
-          name,
-        )),
-      memo,
-    )
-    #(_, memo), _ -> #(
-      signatures.callback_slots(
-        scope.registry,
-        name,
-        value_channel_bound_names(scope.knowledge_base, name),
+    })
+  let cost =
+    apply_args(var_term(scope, name), list.map(params, fn(p) { TVar(p.var) }))
+  latent.Summary(params:, cost:, result: latent.Unknown(None))
+}
+
+// A named function as an operator over its callback slots, the ones the use
+// site supplies.
+fn print_ref(
+  scope: ValueScope,
+  name: QualifiedName,
+  positions: List(Int),
+  memo: Memo,
+) -> #(EffectTerm, Memo) {
+  let #(reading, memo) = ref_reading(scope, name, memo)
+  #(reading_operator(reading, positions), memo)
+}
+
+fn reading_operator(reading: RefReading, positions: List(Int)) -> EffectTerm {
+  case reading {
+    Summarized(summary:, slots:) -> {
+      let renamed =
+        list.map(summary.params, fn(param) { #(param.var, TVar(param.name)) })
+        |> dict.from_list
+      abstract_over_slots(
+        signatures.supplied_slots(slots, positions),
+        effect_term.normalize(effect_term.subst(summary.cost, renamed)),
       )
-        |> signatures.supplied_slots(positions)
-        |> abstract_over_slots(effects.declared_effects(
-          scope.knowledge_base,
-          name,
-        )),
-      memo,
-    )
+    }
+    Declared(term:, slots:) ->
+      abstract_over_slots(signatures.supplied_slots(slots, positions), term)
+  }
+}
+
+// A named function applied to argument values: its summary, or its line's
+// stated as one, bound to them.
+fn applied_ref(
+  scope: ValueScope,
+  form: latent.Form,
+  args: List(latent.Form),
+  memo: Memo,
+) -> #(EffectTerm, latent.Form, Memo) {
+  case form {
+    latent.Ref(name:, free_result:, ..) -> {
+      let #(summary, memo) = ref_summary(scope, name, free_result, memo)
+      latent.applied(latent.Closure(-1, summary), args, value_host(scope), memo)
+    }
+    latent.Free
+    | latent.Never
+    | latent.Pending
+    | latent.Closure(..)
+    | latent.Alt(_)
+    | latent.Views(..)
+    | latent.Bounded(_)
+    | latent.Unknown(_)
+    | latent.Var(_)
+    | latent.Applied(..) -> latent.applied(form, args, value_host(scope), memo)
+  }
+}
+
+// What activating everything a named function holds can cost: its summary, or
+// its line's stated as one, with every parameter receiving `[Unknown]`, and
+// what it returns. A function already being read this way is accounted for.
+fn deep_ref(
+  scope: ValueScope,
+  form: latent.Form,
+  memo: Memo,
+) -> #(EffectTerm, Memo) {
+  case form {
+    latent.Ref(name:, free_result:, ..) -> {
+      use <- bool.guard(set.contains(scope.deeps, name), #(
+        effect_term.pure(),
+        memo,
+      ))
+      let inner = ValueScope(..scope, deeps: set.insert(scope.deeps, name))
+      let #(summary, memo) = ref_summary(inner, name, free_result, memo)
+      latent.deep(latent.Closure(-1, summary), value_host(inner), memo)
+    }
+    latent.Free
+    | latent.Never
+    | latent.Pending
+    | latent.Closure(..)
+    | latent.Alt(_)
+    | latent.Views(..)
+    | latent.Bounded(_)
+    | latent.Unknown(_)
+    | latent.Var(_)
+    | latent.Applied(..) -> latent.deep(form, value_host(scope), memo)
   }
 }
 
@@ -11115,10 +10987,12 @@ fn callable_view(
   case
     unresolved_return(computed, in_scope)
     && same_bound_arguments(
+      function,
       scope.function_map,
-      scope.context,
+      view.context,
       scope.knowledge_base,
       scope.registry,
+      scope.reading,
       view.modules,
     ),
     effects.structural_baseline_view(scope.knowledge_base)
@@ -11152,16 +11026,63 @@ fn callable_view_on(
   function: Function,
   memo: Memo,
 ) -> #(Result(EffectTerm, ReturnedOperatorReason), Memo) {
-  case returned_positions(scope, function, memo) {
+  let #(positions, arity) = published_shape(scope, function, memo)
+  case positions {
     Error(reason) -> #(Error(reason), memo)
     Ok(positions) -> {
       let #(read, memo) = function_summary(scope, function.name, memo)
       case read {
         None -> #(Error(UnresolvedReturnTail), memo)
         Some(read) ->
-          published_result(scope, read.entry.summary, positions, memo)
+          published_result(
+            scope,
+            read.entry.summary,
+            written_positions(read.entry.summary.result, arity)
+              |> option.unwrap(positions),
+            memo,
+          )
       }
     }
+  }
+}
+
+// Every position of a closure a written operator states with one binder for
+// each of the `arity` parameters of the function it describes, in order, read
+// through a callable view as `latent.print` reads it, and of a choice every
+// member of which gives the same positions; `None` for any other value.
+fn written_positions(
+  form: latent.Form,
+  arity: Option(Int),
+) -> Option(List(Int)) {
+  case form, arity {
+    latent.Closure(site:, summary:), Some(arity)
+      if site == latent.written_site
+    ->
+      case list.length(summary.params) == arity {
+        True -> Some(list.map(summary.params, fn(param) { param.position }))
+        False -> None
+      }
+    latent.Views(callable: Some(callable), ..), _ ->
+      written_positions(callable, arity)
+    latent.Alt([first, ..rest]), _ ->
+      list.fold(rest, written_positions(first, arity), fn(positions, member) {
+        case written_positions(member, arity) == positions {
+          True -> positions
+          False -> None
+        }
+      })
+    latent.Closure(..), _
+    | latent.Alt([]), _
+    | latent.Free, _
+    | latent.Never, _
+    | latent.Pending, _
+    | latent.Ref(..), _
+    | latent.Views(callable: None, ..), _
+    | latent.Bounded(_), _
+    | latent.Unknown(_), _
+    | latent.Var(_), _
+    | latent.Applied(..), _
+    -> None
   }
 }
 
@@ -11191,41 +11112,67 @@ fn published_result(
   #(published_operator(published), memo)
 }
 
-// The callback positions of the function `function` returns: its written
-// return type's, else the type each target that builds it inferred, which
-// must agree. A target building it that typed nothing leaves them unknown.
-fn returned_positions(
+// What the function `function` returns says of itself. Its callback
+// positions: its written return type's, an alias another module defines read
+// where it is defined, else the type each target that builds it inferred,
+// which must agree; a target building it that typed nothing leaves them
+// unknown. How many parameters it takes: what its written return type and the
+// scheme each target that builds it inferred agree on, or the one of them
+// that says.
+fn published_shape(
   scope: ValueScope,
   function: Function,
   memo: Memo,
-) -> Result(List(Int), ReturnedOperatorReason) {
-  case function.return {
+) -> #(Result(List(Int), ReturnedOperatorReason), Option(Int)) {
+  let key =
+    QualifiedName(module: scope.context.module_path, function: function.name)
+  let schemes =
+    typeinfo.read_schemes_at(
+      scope.reading,
+      function.location.start,
+      function.location.end,
+    )
+    |> list.filter(fn(entry) {
+      case memo.targets {
+        Some(targets) -> set.contains(targets, entry.0)
+        None -> True
+      }
+    })
+    |> list.map(pair.second)
+  let positions = case function.return {
     Some(return_type) ->
       signatures.returned_callback_positions(
         return_type,
         scope.cache.fn_alias_types,
       )
+      |> result.map(fn(positions) {
+        signatures.returned_function_positions(scope.registry, key)
+        |> list.append(positions, _)
+        |> list.unique
+        |> list.sort(int.compare)
+      })
       |> result.replace_error(ReturnIsNotAFunction)
     None ->
-      case
-        typeinfo.read_schemes_at(
-          scope.reading,
-          function.location.start,
-          function.location.end,
-        )
-        |> list.filter(fn(entry) {
-          case memo.targets {
-            Some(targets) -> set.contains(targets, entry.0)
-            None -> True
-          }
-        })
-        |> list.map(fn(entry) { scheme_positions(entry.1) })
-        |> list.unique
-      {
+      case list.unique(list.map(schemes, scheme_positions)) {
         [single] -> single
         _ -> Error(UnresolvedReturnTail)
       }
   }
+  let arity =
+    agreed_arity(
+      list.map(schemes, fn(read) {
+        case read {
+          Some(typeinfo.ReadScheme(
+            scheme: girard.Scheme(type_: girard.Fn(return:, ..), ..),
+            ..,
+          )) -> Some(return)
+          Some(_) | None -> None
+        }
+      })
+        |> types_arity,
+      signatures.lookup_returned_arity(scope.registry, key),
+    )
+  #(positions, arity)
 }
 
 // The callback positions of the function a scheme's function returns: proven
@@ -11240,17 +11187,7 @@ fn scheme_positions(
       ..,
     )) ->
       case return {
-        girard.Fn(arguments:, ..) ->
-          Ok(
-            list.index_map(arguments, fn(argument, index) { #(argument, index) })
-            |> list.filter_map(fn(entry) {
-              case entry.0 {
-                girard.Fn(..) -> Ok(entry.1)
-                girard.Named(..) | girard.Tuple(..) | girard.Var(..) ->
-                  Error(Nil)
-              }
-            }),
-          )
+        girard.Fn(arguments:, ..) -> Ok(function_positions(arguments))
         girard.Named(..) | girard.Tuple(..) -> Error(ReturnIsNotAFunction)
         girard.Var(..) -> Error(UnresolvedReturnTail)
       }
@@ -11300,6 +11237,7 @@ fn module_scope(
     lexicon: empty_lexicon(),
     operators: dict.new(),
     visited: set.new(),
+    deeps: set.new(),
   )
 }
 
@@ -11464,10 +11402,10 @@ fn resolve_argument_effects(
       }
     // A closure in a first-order position contributes nothing here — its body
     // is walked by the enclosing extractor. (Operator positions are handled by
-    // `operator_term_for_argument`, which lifts the closure to an operator.)
+    // `print_value`, which prints the closure as an operator.)
     types.Closure(_, _, _) -> effect_term.unknown()
     // Branches and returned operators are only resolvable in an operator
-    // position (handled by `operator_term_for_argument`); first-order, they're
+    // position (handled by `print_value`); first-order, they're
     // conservative.
     types.Choice(_) -> effect_term.unknown()
     types.ReturnedOperator(_, _) -> effect_term.unknown()
@@ -11487,9 +11425,7 @@ fn resolve_argument_effects(
 
 // Local call resolution
 //
-// Resolve same-module calls transitively, memoized over the call-graph SCC
-// structure: a collapsible component shares one full-reachability analysis,
-// everything else keys precisely on same-SCC ancestors.
+// Resolve same-module calls through the callee's function summary.
 
 fn resolve_unknown_local(
   local_call: LocalCall,
@@ -11513,21 +11449,6 @@ fn resolve_unknown_local(
         effect_term.unknown(),
       ),
     ],
-    memo,
-  ))
-  // A function already being walked up the call stack: what it does with this
-  // call's arguments is the summary that walk is computing.
-  use <- bool.guard(when: set.contains(visited, local_call.function), return: #(
-    back_edge(
-      local_call,
-      args,
-      function_map,
-      context,
-      registry,
-      reading,
-      cache,
-      memo,
-    ),
     memo,
   ))
   case dict.get(function_map, local_call.function) {
@@ -11568,89 +11489,87 @@ fn resolve_unknown_local(
           ],
           memo,
         )
-        // A genuine same-module body: memoize its transitive analysis,
-        // keyed by callee + same-SCC ancestors (see `memo_key`). The cached
-        // list holds in-body call spans, which are call-site-independent, so
-        // it is reusable verbatim across every caller sharing the key.
-        False ->
-          memoized_local(
-            local_call.function,
-            local_definition,
-            visited,
-            function_map,
-            context,
-            knowledge_base,
-            registry,
-            reading,
-            cache,
-            memo,
-          )
+        // A genuine same-module body: its summary's calls.
+        False -> {
+          let scope =
+            ValueScope(
+              ..module_scope(
+                function_map,
+                context,
+                knowledge_base,
+                registry,
+                reading,
+                cache,
+              ),
+              visited:,
+            )
+          summary_calls(scope, local_call, local_definition, args, memo)
+        }
       }
     }
   }
 }
 
-// A call back into `local_call`'s function while it is walked up the stack.
-// What that call does with its arguments is the function's own summary, still
-// being computed: it is stated as the function's recursion marker applied to
-// its callback parameters, which the call site binds as it binds any callee's,
-// and the walk of the function resolves. A function with no callback parameter
-// does the same thing whatever it is passed, which the walk up the stack
-// already gathers.
-fn back_edge(
+// What a call into a same-module function charges: its summary's calls,
+// which the caller binds as it binds any callee's. A call into a summary
+// still being computed is a call back: one entry stating what the summary
+// costs so far, none where the call passes on the parameters it was handed.
+// In a component of first-order functions every call between members is one,
+// until the component settles.
+fn summary_calls(
+  scope: ValueScope,
   local_call: LocalCall,
+  definition: Definition(Function),
   args: List(types.CallArgument),
-  function_map: dict.Dict(String, Definition(Function)),
-  context: ImportContext,
-  registry: SignatureRegistry,
-  reading: typeinfo.ModuleReading,
-  cache: LocalCache,
   memo: Memo,
-) -> List(CollectedCall) {
-  case dict.get(function_map, local_call.function) {
-    Error(Nil) -> []
-    Ok(definition) ->
-      case collapsed(local_call.function, cache) {
-        True ->
-          case dict.get(memo.collapsed_vars, local_call.function) {
-            Ok([_, ..] as variables) -> [
-              plain_call(
-                types.ResolvedCall(
-                  name: QualifiedName(
-                    module: context.module_path,
-                    function: local_call.function,
-                  ),
-                  span: local_call.span,
-                ),
-                effect_term.normalize(TUnion(list.map(variables, TVar))),
-              ),
-            ]
-            _ -> []
-          }
-        False ->
-          case passes_its_frame_on(args, definition, registry, reading) {
-            True -> []
-            False -> [
-              plain_call(
-                types.ResolvedCall(
-                  name: QualifiedName(
-                    module: context.module_path,
-                    function: local_call.function,
-                  ),
-                  span: local_call.span,
-                ),
-                recursion_application(
-                  local_call.function,
-                  recursion_variables(
-                    local_call.function,
-                    definition,
-                    cache,
-                    memo,
-                  ),
-                ),
-              ),
-            ]
-          }
+) -> #(List(CollectedCall), Memo) {
+  let qualified =
+    QualifiedName(
+      module: scope.context.module_path,
+      function: local_call.function,
+    )
+  let #(read, memo) = function_summary(scope, local_call.function, memo)
+  let memo = case read {
+    Some(read) ->
+      flow.spend(memo, list.length(read.entry.calls), summaries_access())
+    None -> memo
+  }
+  use <- bool.guard(when: flow.exhausted(memo, summaries_access()), return: #(
+    [],
+    memo,
+  ))
+  let first_order = first_order_component(local_call.function, scope)
+  let settled =
+    flow.settled(
+      memo,
+      summary_key(flow.Named(local_call.function), memo),
+      summaries_access(),
+    )
+  case read {
+    None -> #([], memo)
+    Some(flow.Read(entry:, open: False)) if settled || !first_order -> #(
+      entry.calls,
+      memo,
+    )
+    Some(flow.Read(entry:, ..)) ->
+      case
+        first_order,
+        passes_its_frame_on(args, definition, scope.registry, scope.reading)
+      {
+        True, _ -> #(
+          component_call_back(qualified, local_call.span, definition, entry),
+          memo,
+        )
+        False, True -> #([], memo)
+        False, False -> #(
+          [
+            plain_call(
+              types.ResolvedCall(name: qualified, span: local_call.span),
+              entry.summary.cost,
+            ),
+          ],
+          memo,
+        )
       }
   }
 }
@@ -11711,478 +11630,12 @@ fn holds_no_function(
   registry: SignatureRegistry,
   reading: typeinfo.ModuleReading,
 ) -> Bool {
-  case typeinfo.types_at(reading, arg.span.start, arg.span.end) {
-    [] -> False
-    types ->
-      list.all(types, fn(type_) {
-        case type_ {
-          Some(type_) ->
-            typedefs.shape(type_, registry.shapes) == typedefs.NoArrows
-          None -> False
-        }
-      })
-  }
-}
-
-// Whether `function` belongs to a component analysed as one union, where a
-// call back in is already gathered by the walk of the component.
-fn collapsed(function: String, cache: LocalCache) -> Bool {
-  case dict.get(cache.scc_id, function) {
-    Ok(scc) -> set.contains(cache.collapsible, scc)
-    Error(Nil) -> False
-  }
-}
-
-// The variables of `function`'s parameters its summary is stated over: what
-// its walk settled on, else its callback parameters.
-fn recursion_variables(
-  function: String,
-  definition: Definition(Function),
-  cache: LocalCache,
-  memo: Memo,
-) -> List(String) {
-  case dict.get(memo.recursion_vars, function) {
-    Ok(variables) -> variables
-    Error(Nil) ->
-      list.map(local_polymorphic_bounds(definition, cache), fn(bound) {
-        bound.name
-      })
-  }
-}
-
-// The walk of `function` over `walk`, with every call back into it stated over
-// a set of its parameters' variables closed under the walk: where the walk
-// names a variable of a parameter the set lacks — a field of a record
-// parameter, or one a call back passes on in another's place — it is walked
-// again from `memo` with that variable added, so the summary binds every way
-// its effects depend on its arguments. The calls back are then resolved.
-fn walk_recursive(
-  function: String,
-  definition: Definition(Function),
-  bound: fn() -> PathBound,
-  cache: LocalCache,
-  memo: Memo,
-  walk: fn(Memo) -> #(List(CollectedCall), Memo),
-) -> #(List(CollectedCall), Memo) {
-  // A function on no cycle is never called back into: its walk names no
-  // marker of its own.
-  let scc = dict.get(cache.scc_id, function) |> result.unwrap(-1)
-  use <- bool.lazy_guard(
-    when: !set.contains(cache.recursive, scc),
-    return: fn() { walk(memo) },
+  latent.joined_shape(
+    typeinfo.types_at(reading, arg.span.start, arg.span.end),
+    latent.WholeType,
+    registry.shapes,
   )
-  closed_walk(
-    function,
-    definition,
-    recursion_variables(function, definition, cache, memo),
-    bound(),
-    memo,
-    walk,
-  )
-}
-
-// What the variables of a recursive group's calls back in may name, read off
-// the group alone. Every variable the group's first walk names is admitted,
-// `written`: that walk names every path the source writes, and those it
-// builds through calls out of the group. A variable discovered past those is
-// admitted up to `nesting`, the deepest nesting of the types the group's
-// parameters are written with, beyond the longest path the first walk names,
-// since a call back in builds a longer one only out of a value of a type that
-// holds itself. The number discovered is admitted up to the group's
-// `parameters` times the paths so long over the labels its first walk names,
-// `labels` of them. Variables past either read as `[Unknown]`.
-type PathBound {
-  PathBound(
-    // Measured only where a variable outgrows the first walk's longest path.
-    nesting: fn() -> Int,
-    parameters: Int,
-    written: Set(String),
-    longest: Option(Int),
-    labels: Int,
-  )
-}
-
-// The bound of the group `members` form, before its first walk.
-fn path_bound(
-  members: List(String),
-  function_map: dict.Dict(String, Definition(Function)),
-  context: ImportContext,
-  registry: SignatureRegistry,
-) -> PathBound {
-  let parameters =
-    list.fold(members, 0, fn(count, member) {
-      case dict.get(function_map, member) {
-        Ok(definition) -> count + list.length(definition.definition.parameters)
-        Error(Nil) -> count
-      }
-    })
-  let nesting = fn() {
-    list.fold(members, 0, fn(deepest, member) {
-      signatures.lookup(registry, QualifiedName(context.module_path, member))
-      |> option.unwrap([])
-      |> list.fold(deepest, fn(deepest, parameter) {
-        case parameter.annotation {
-          Some(type_) ->
-            int.max(deepest, typedefs.type_nesting(registry.types, type_))
-          None -> deepest
-        }
-      })
-    })
-  }
-  PathBound(nesting:, parameters:, written: set.new(), longest: None, labels: 0)
-}
-
-// The bound once a first walk named `variables`.
-fn bounded_by(bound: PathBound, variables: List(String)) -> PathBound {
-  case bound.longest {
-    Some(_) -> bound
-    None ->
-      PathBound(
-        ..bound,
-        written: set.from_list(variables),
-        longest: Some(
-          list.fold(variables, 0, fn(longest, variable) {
-            int.max(longest, path_length(variable))
-          }),
-        ),
-        labels: list.flat_map(variables, fn(variable) {
-            list.drop(string.split(variable, "."), 1)
-          })
-          |> list.unique
-          |> list.length,
-      )
-  }
-}
-
-// Whether `variables` leave what `bound` admits: of those the first walk did
-// not name, one names a longer path, or there are more of them than paths so
-// long allow.
-fn beyond(bound: PathBound, variables: List(String)) -> Bool {
-  let discovered =
-    list.filter(variables, fn(variable) {
-      !set.contains(bound.written, variable)
-    })
-  let past = fn(depth) {
-    list.any(discovered, fn(variable) { path_length(variable) > depth })
-    || list.length(discovered)
-    > bound.parameters * { depth + 1 } * { bound.labels + 1 }
-  }
-  // Within the first walk's own reach the variables are within any depth
-  // the nesting adds to it.
-  let longest = option.unwrap(bound.longest, 0)
-  past(longest) && past(bound.nesting() + longest)
-}
-
-// How many field labels a variable's path passes.
-fn path_length(variable: String) -> Int {
-  list.length(string.split(variable, ".")) - 1
-}
-
-// The variables only grow, and within the finite set `bound` admits, as
-// `collapsed_rounds`' do; a summary whose variables leave it is read with
-// `[Unknown]` beside it.
-fn closed_walk(
-  function: String,
-  definition: Definition(Function),
-  variables: List(String),
-  bound: PathBound,
-  before: Memo,
-  walk: fn(Memo) -> #(List(CollectedCall), Memo),
-) -> #(List(CollectedCall), Memo) {
-  let #(calls, memo) =
-    walk(
-      Memo(
-        ..before,
-        recursion_vars: dict.insert(before.recursion_vars, function, variables),
-      ),
-    )
-  let marker = recursion_marker(function)
-  let named = calls_free_vars(calls)
-  let walked = parameter_variables(named, definition)
-  let bound = bounded_by(bound, list.append(variables, walked))
-  let missing = case set.contains(named, marker) {
-    False -> []
-    True ->
-      list.filter(walked, fn(variable) { !list.contains(variables, variable) })
-  }
-  case missing, beyond(bound, list.append(variables, missing)) {
-    [], _ -> #(resolved_recursion(calls, function, variables), memo)
-    _, True -> #(
-      resolved_recursion(
-        [
-          plain_call(unknown_call(function, definition), effect_term.unknown()),
-          ..calls
-        ],
-        function,
-        variables,
-      ),
-      memo,
-    )
-    _, False ->
-      closed_walk(
-        function,
-        definition,
-        list.append(variables, missing),
-        bound,
-        before,
-        walk,
-      )
-  }
-}
-
-// A call standing for `function` itself, at its declaration.
-fn unknown_call(
-  function: String,
-  definition: Definition(Function),
-) -> ResolvedCall {
-  types.ResolvedCall(
-    name: QualifiedName(module: "", function:),
-    span: definition.definition.location,
-  )
-}
-
-// The variables among `named` that stand for one of `definition`'s parameters
-// or a path into one, in name order.
-fn parameter_variables(
-  named: Set(String),
-  definition: Definition(Function),
-) -> List(String) {
-  rooted_variables(
-    variables_by_root(named),
-    named_function_params(definition.definition),
-  )
-}
-
-// The variables of `named` that are not recursion markers, by the parameter
-// each is rooted at: read once for every member asking.
-pub fn variables_by_root(
-  named: Set(String),
-) -> dict.Dict(String, List(String)) {
-  set.fold(named, dict.new(), fn(acc, variable) {
-    case is_recursion_marker(variable) {
-      True -> acc
-      False ->
-        dict.upsert(acc, path_root(variable), fn(existing) {
-          [variable, ..option.unwrap(existing, [])]
-        })
-    }
-  })
-}
-
-// The variables `by_root` holds that are rooted at one of `parameters`,
-// sorted.
-pub fn rooted_variables(
-  by_root: dict.Dict(String, List(String)),
-  parameters: Set(String),
-) -> List(String) {
-  parameters
-  |> set.to_list
-  |> list.flat_map(fn(parameter) {
-    dict.get(by_root, parameter) |> result.unwrap([])
-  })
-  |> list.sort(string.compare)
-}
-
-// The lifted operator of a reference to `name`, a function already being walked
-// up the stack, at a site supplying its callbacks at `positions`: as
-// `lift_local_function` abstracts the function's walk, over its recursion
-// marker in place of the walk. A function with no callback parameter
-// contributes nothing beyond what the walk up the stack gathers.
-fn recursive_reference(
-  name: String,
-  definition: Definition(Function),
-  positions: List(Int),
-  cache: LocalCache,
-  memo: Memo,
-) -> EffectTerm {
-  case collapsed(name, cache) {
-    True -> pure_operator(positions)
-    False ->
-      abstract_over_slots(
-        signatures.supplied_slots(
-          cached_callback_slots(definition.definition, cache),
-          positions,
-        ),
-        recursion_application(
-          name,
-          recursion_variables(name, definition, cache, memo),
-        ),
-      )
-  }
-}
-
-// `function`'s recursion marker applied to the variables of its parameters its
-// summary is stated over, in that order.
-fn recursion_application(
-  function: String,
-  variables: List(String),
-) -> EffectTerm {
-  list.fold(variables, TVar(recursion_marker(function)), fn(operator, variable) {
-    types.TApp(operator, TVar(variable))
-  })
-}
-
-// The variable a call back into `function` is stated through until the walk of
-// `function` resolves it.
-fn recursion_marker(function: String) -> String {
-  "<recursion:" <> function <> ">"
-}
-
-fn is_recursion_marker(name: String) -> Bool {
-  string.starts_with(name, "<recursion:")
-  || string.starts_with(name, "<returns:")
-}
-
-// The function an entry of the walked set names.
-fn walked_function(entry: String) -> String {
-  case entry {
-    "<returns>" <> function -> function
-    function -> function
-  }
-}
-
-// `calls`, gathered by walking `function` over its callback parameters
-// `bounds`, with each call back into it resolved: the function's summary is the
-// least fixed point of its body over those calls, iterated from pure, and each
-// call back reads that summary applied to its own arguments. Iteration stops at
-// `recursion_fuel` rounds, past which the summary reads `[Unknown]`.
-fn resolved_recursion(
-  calls: List(CollectedCall),
-  function: String,
-  params: List(String),
-) -> List(CollectedCall) {
-  let marker = recursion_marker(function)
-  use <- bool.guard(
-    when: !set.contains(calls_free_vars(calls), marker),
-    return: calls,
-  )
-  let body = union_of(calls)
-  let summary =
-    recursion_fixpoint(
-      marker,
-      params,
-      body,
-      effect_term.pure(),
-      effect_term.unknown(),
-      growth_bound(body, marker),
-      0,
-    )
-  let bindings = dict.from_list([#(marker, summary)])
-  let resolve = fn(term) {
-    case set.contains(effect_term.free_vars(term), marker) {
-      True -> effect_term.normalize(effect_term.subst(term, bindings))
-      False -> term
-    }
-  }
-  list.map(calls, fn(one) {
-    CollectedCall(
-      ..one,
-      resolution: Resolution(
-        ..one.resolution,
-        term: resolve(collected_term(one)),
-        fallback: types.map_fallback(one.resolution.fallback, resolve),
-      ),
-    )
-  })
-}
-
-// The least fixed point of `body` over `marker`, iterated from `current`:
-// `top` over `params` once `bound` rounds pass without the iteration settling,
-// or once a round's term outgrows `work_bound`'s size, which bounds the work of
-// every round's substitution and normalization.
-fn recursion_fixpoint(
-  marker: String,
-  params: List(String),
-  body: EffectTerm,
-  current: EffectTerm,
-  top: EffectTerm,
-  bound: Int,
-  rounds: Int,
-) -> EffectTerm {
-  let next =
-    effect_term.normalize(effect_term.subst(
-      body,
-      dict.from_list([#(marker, wrap_binders(params, current))]),
-    ))
-  case next == current, rounds + 1 >= bound || outgrows(next, body) {
-    True, _ -> wrap_binders(params, next)
-    False, True -> wrap_binders(params, top)
-    False, False ->
-      recursion_fixpoint(marker, params, body, next, top, bound, rounds + 1)
-  }
-}
-
-// Whether a round's term has grown past the work a fixed point of `body` is
-// given: 16 times the size of `body`. A union of `body`'s labels and variables
-// is never larger than `body`; only a term applying an operator to what the
-// last round built grows past it.
-fn outgrows(term: EffectTerm, body: EffectTerm) -> Bool {
-  term_size(term, 0) > 16 * term_size(body, 0)
-}
-
-// How many nodes `term` holds, beside `acc`.
-fn term_size(term: EffectTerm, acc: Int) -> Int {
-  case term {
-    types.TLabels(labels) -> acc + 1 + set.size(labels)
-    types.TUnion(terms) ->
-      list.fold(terms, acc + 1, fn(acc, one) { term_size(one, acc) })
-    types.TApp(operator, argument) ->
-      term_size(argument, term_size(operator, acc + 1))
-    types.TAbs(_, body) -> term_size(body, acc + 1)
-    types.TTop | TVar(_) -> acc + 1
-  }
-}
-
-// How many rounds the fixed point of `body` over `marker` may take. Where
-// `body` applies nothing but `marker`, each round adds one of the labels and
-// variables `body` names, or settles, so it settles within that many rounds
-// and the bound is never reached. Where it applies an operator, a round can
-// build a larger term than the last; such a term is given 32 rounds more.
-fn growth_bound(body: EffectTerm, marker: String) -> Int {
-  let atoms = term_atoms(body)
-  case applies_an_operator(body, marker) {
-    False -> atoms + 2
-    True -> atoms + 34
-  }
-}
-
-// The labels and variables `term` names, counted.
-fn term_atoms(term: EffectTerm) -> Int {
-  let labels = term_labels(term, set.new())
-  set.size(labels) + set.size(effect_term.free_vars(term))
-}
-
-fn term_labels(term: EffectTerm, acc: Set(String)) -> Set(String) {
-  case term {
-    types.TLabels(labels) -> set.union(acc, labels)
-    types.TUnion(terms) ->
-      list.fold(terms, acc, fn(acc, one) { term_labels(one, acc) })
-    types.TApp(operator, argument) ->
-      term_labels(argument, term_labels(operator, acc))
-    types.TAbs(_, body) -> term_labels(body, acc)
-    types.TTop | TVar(_) -> acc
-  }
-}
-
-// Whether `term` applies or abstracts anything but `marker`.
-fn applies_an_operator(term: EffectTerm, marker: String) -> Bool {
-  case term {
-    types.TApp(operator, argument) ->
-      !applies_only(operator, marker) || applies_an_operator(argument, marker)
-    types.TUnion(terms) -> list.any(terms, applies_an_operator(_, marker))
-    types.TAbs(_, _) -> True
-    types.TLabels(_) | types.TTop | TVar(_) -> False
-  }
-}
-
-// Whether `operator` is `marker` applied to arguments that apply nothing.
-fn applies_only(operator: EffectTerm, marker: String) -> Bool {
-  case operator {
-    TVar(name) -> name == marker
-    types.TApp(inner, argument) ->
-      applies_only(inner, marker) && !applies_an_operator(argument, marker)
-    _ -> False
-  }
+  == typedefs.NoArrows
 }
 
 // Whether a declaration answers for every caller of a same-module name, so a
@@ -12313,466 +11766,6 @@ fn catalog_answers_for(
         ),
       )
     }
-  }
-}
-
-// Resolve a same-module non-external call, memoized.
-//
-// A call into a **collapsible** SCC (every member first-order) returns that
-// component's single full-reachability analysis — every member is mutually
-// reachable, so they share one effect set, and a public entry's truncated union
-// already equals that set, so collapsing changes nothing but cost. This is what
-// keeps a dense first-order parser linear instead of exploding over the
-// component's exponentially-many ancestor subsets.
-//
-// Any other callee is **effect-polymorphic** (its analysis carries free param
-// variables bound per call site, so the result genuinely depends on which
-// ancestors cycle-truncation cut): key by callee + same-SCC ancestors, which is
-// exact, and analyse the body live on a miss.
-fn memoized_local(
-  function: String,
-  local_definition: Definition(Function),
-  visited: Set(String),
-  function_map: dict.Dict(String, Definition(Function)),
-  context: ImportContext,
-  knowledge_base: KnowledgeBase,
-  registry: SignatureRegistry,
-  reading: typeinfo.ModuleReading,
-  cache: LocalCache,
-  memo: Memo,
-) -> #(List(CollectedCall), Memo) {
-  let scc = dict.get(cache.scc_id, function) |> result.unwrap(-1)
-  case set.contains(cache.collapsible, scc) {
-    True ->
-      collapsed_member_view(
-        function,
-        scc,
-        function_map,
-        context,
-        knowledge_base,
-        registry,
-        reading,
-        cache,
-        memo,
-      )
-    False -> {
-      // Seed synthetic bounds for the callee's own fn-typed params so its body
-      // can produce effect variables too (nested higher-order calls stay
-      // polymorphic through the transitive analysis).
-      let nested_bounds =
-        synthetic_fn_typed_bounds(unbound_fn_typed_params(
-          local_definition,
-          [],
-          cache,
-        ))
-      let key = memo_key(function, visited, cache)
-      case dict.get(memo.locals, key) {
-        Ok(cached) -> #(cached, memo)
-        Error(Nil) -> {
-          let #(result, memo) =
-            walk_local(
-              function,
-              local_definition,
-              set.insert(visited, function),
-              nested_bounds,
-              function_map,
-              context,
-              knowledge_base,
-              registry,
-              reading,
-              cache,
-              memo,
-            )
-          #(result, Memo(..memo, locals: dict.insert(memo.locals, key, result)))
-        }
-      }
-    }
-  }
-}
-
-// The body of `function` walked from inside its own frame, its calls back in
-// stated over its parameters' variables.
-fn walk_local(
-  function: String,
-  local_definition: Definition(Function),
-  visited: Set(String),
-  bounds: List(ParamBound),
-  function_map: dict.Dict(String, Definition(Function)),
-  context: ImportContext,
-  knowledge_base: KnowledgeBase,
-  registry: SignatureRegistry,
-  reading: typeinfo.ModuleReading,
-  cache: LocalCache,
-  memo: Memo,
-) -> #(List(CollectedCall), Memo) {
-  use memo <- walk_recursive(
-    function,
-    local_definition,
-    fn() { path_bound([function], function_map, context, registry) },
-    cache,
-    memo,
-  )
-  collect_effects(
-    without_returned_closure(local_definition.definition),
-    function_map,
-    context,
-    knowledge_base,
-    visited,
-    bounds,
-    registry,
-    reading,
-    FunctionFrame,
-    cache,
-    memo,
-  )
-}
-
-// The full-reachability analysis of a collapsible SCC, computed once and shared
-// by all its members. Each member is analysed with the *whole* component marked
-// visited, so intra-SCC calls truncate immediately (every member's direct
-// effects are gathered exactly once across the union, and lower SCCs resolve
-// through the cache); the union over members is the component's reachable
-// effect. Keyed by SCC id, so the members beyond the first are free.
-fn collapsed_scc(
-  scc: Int,
-  function_map: dict.Dict(String, Definition(Function)),
-  context: ImportContext,
-  knowledge_base: KnowledgeBase,
-  registry: SignatureRegistry,
-  reading: typeinfo.ModuleReading,
-  cache: LocalCache,
-  memo: Memo,
-) -> #(List(CollectedCall), Memo) {
-  let members = dict.get(cache.members, scc) |> result.unwrap([])
-  case dict.get(memo.sccs, scc), set.contains(memo.collapsing, scc) {
-    Ok(cached), _ -> #(cached, memo)
-    Error(Nil), True -> #(reentered_scc(members, function_map, context), memo)
-    Error(Nil), False -> {
-      let outer = memo.collapsing
-      let memo = Memo(..memo, collapsing: set.insert(outer, scc))
-      let #(result, memo) = case set.contains(cache.recursive, scc) {
-        True ->
-          collapsed_rounds(
-            members,
-            function_map,
-            context,
-            knowledge_base,
-            registry,
-            reading,
-            cache,
-            memo,
-            dict.take(memo.collapsed_vars, members),
-            path_bound(members, function_map, context, registry),
-          )
-        // A component that never calls back into itself is walked once.
-        False ->
-          collapsed_union(
-            members,
-            function_map,
-            context,
-            knowledge_base,
-            registry,
-            reading,
-            cache,
-            memo,
-          )
-      }
-      #(
-        result,
-        Memo(
-          ..memo,
-          collapsing: outer,
-          sccs: dict.insert(memo.sccs, scc, result),
-          member_views: member_views(
-            members,
-            result,
-            function_map,
-            memo.member_views,
-          ),
-        ),
-      )
-    }
-  }
-}
-
-// `function`'s answer from its component's union: the view the union's
-// completion stored, or `member_view` of the union while it is still being
-// built.
-fn collapsed_member_view(
-  function: String,
-  scc: Int,
-  function_map: dict.Dict(String, Definition(Function)),
-  context: ImportContext,
-  knowledge_base: KnowledgeBase,
-  registry: SignatureRegistry,
-  reading: typeinfo.ModuleReading,
-  cache: LocalCache,
-  memo: Memo,
-) -> #(List(CollectedCall), Memo) {
-  case dict.get(memo.member_views, function) {
-    Ok(view) -> #(view, memo)
-    Error(Nil) -> {
-      let #(calls, memo) =
-        collapsed_scc(
-          scc,
-          function_map,
-          context,
-          knowledge_base,
-          registry,
-          reading,
-          cache,
-          memo,
-        )
-      case dict.get(memo.member_views, function) {
-        Ok(view) -> #(view, memo)
-        Error(Nil) -> {
-          let members = dict.get(cache.members, scc) |> result.unwrap([])
-          let views = member_views(members, calls, function_map, dict.new())
-          #(dict.get(views, function) |> result.unwrap(calls), memo)
-        }
-      }
-    }
-  }
-}
-
-// Each member's answer from a collapsed component's union, beside `views`:
-// without the variables of parameters only other members name, which stand
-// for what a call into that member passes, and which each call a member makes
-// back in already states bound to its own arguments.
-fn member_views(
-  members: List(String),
-  calls: List(CollectedCall),
-  function_map: dict.Dict(String, Definition(Function)),
-  views: dict.Dict(String, List(CollectedCall)),
-) -> dict.Dict(String, List(CollectedCall)) {
-  let parameters =
-    list.map(members, fn(member) {
-      #(
-        member,
-        dict.get(function_map, member)
-          |> result.map(fn(definition) {
-            named_function_params(definition.definition)
-          })
-          |> result.unwrap(set.new()),
-      )
-    })
-  let named = calls_free_vars(calls)
-  list.fold(parameters, views, fn(views, entry) {
-    let #(member, own) = entry
-    let foreign =
-      list.fold(parameters, set.new(), fn(acc, other) {
-        case other.0 == member {
-          True -> acc
-          False -> set.union(acc, other.1)
-        }
-      })
-      |> set.difference(own)
-    let dropped =
-      named
-      |> set.filter(fn(variable) { set.contains(foreign, path_root(variable)) })
-      |> set.to_list
-      |> list.map(fn(variable) { #(variable, effect_term.pure()) })
-      |> dict.from_list
-    dict.insert(views, member, case dict.is_empty(dropped) {
-      True -> calls
-      False -> list.map(calls, without_variables(_, dropped))
-    })
-  })
-}
-
-// A collected call with `dropped`'s variables read as nothing.
-fn without_variables(
-  one: CollectedCall,
-  dropped: dict.Dict(String, EffectTerm),
-) -> CollectedCall {
-  CollectedCall(
-    ..one,
-    resolution: Resolution(
-      ..one.resolution,
-      term: effect_term.normalize(effect_term.subst(
-        one.resolution.term,
-        dropped,
-      )),
-    ),
-  )
-}
-
-// The members of a collapsed component walked as one union, each call back in
-// from inside contributing the variables of the callee's parameters the last
-// round's union names, bound to that call's arguments — a field of a record
-// parameter rebound on the way round reaches the walk. Repeated until no
-// member's variables change. The variables only grow, and settle within the
-// finite set a `PathBound` admits; a union whose variables leave it is read
-// with `[Unknown]`.
-fn collapsed_rounds(
-  members: List(String),
-  function_map: dict.Dict(String, Definition(Function)),
-  context: ImportContext,
-  knowledge_base: KnowledgeBase,
-  registry: SignatureRegistry,
-  reading: typeinfo.ModuleReading,
-  cache: LocalCache,
-  memo: Memo,
-  estimate: dict.Dict(String, List(String)),
-  bound: PathBound,
-) -> #(List(CollectedCall), Memo) {
-  let memo =
-    Memo(..memo, collapsed_vars: dict.merge(memo.collapsed_vars, estimate))
-  let #(result, memo) =
-    collapsed_union(
-      members,
-      function_map,
-      context,
-      knowledge_base,
-      registry,
-      reading,
-      cache,
-      memo,
-    )
-  let by_root = variables_by_root(calls_free_vars(result))
-  let next =
-    list.fold(members, estimate, fn(estimate, member) {
-      case dict.get(function_map, member) {
-        Ok(definition) ->
-          case
-            rooted_variables(
-              by_root,
-              named_function_params(definition.definition),
-            )
-          {
-            [] -> estimate
-            variables -> {
-              let before = dict.get(estimate, member) |> result.unwrap([])
-              list.append(before, variables)
-              |> list.unique
-              |> list.sort(string.compare)
-              |> dict.insert(estimate, member, _)
-            }
-          }
-        Error(Nil) -> estimate
-      }
-    })
-  let settled =
-    list.all(members, fn(member) {
-      dict.get(next, member) == dict.get(estimate, member)
-    })
-  let bound = bounded_by(bound, list.flatten(dict.values(next)))
-  let growing = beyond(bound, list.flatten(dict.values(next)))
-  case settled, growing {
-    True, _ -> #(result, memo)
-    False, True -> #(
-      list.append(reentered_scc(members, function_map, context), result),
-      memo,
-    )
-    False, False ->
-      collapsed_rounds(
-        members,
-        function_map,
-        context,
-        knowledge_base,
-        registry,
-        reading,
-        cache,
-        memo,
-        next,
-        bound,
-      )
-  }
-}
-
-// One walk of a collapsed component's members as one union.
-fn collapsed_union(
-  members: List(String),
-  function_map: dict.Dict(String, Definition(Function)),
-  context: ImportContext,
-  knowledge_base: KnowledgeBase,
-  registry: SignatureRegistry,
-  reading: typeinfo.ModuleReading,
-  cache: LocalCache,
-  memo: Memo,
-) -> #(List(CollectedCall), Memo) {
-  let scc_set = set.from_list(members)
-  list.fold(members, #([], memo), fn(state, name) {
-    let #(acc, memo) = state
-    collapsed_member(
-      name,
-      acc,
-      scc_set,
-      function_map,
-      context,
-      knowledge_base,
-      registry,
-      reading,
-      cache,
-      memo,
-    )
-  })
-}
-
-// Re-entering a component that is being collapsed is a cycle the call graph
-// should have closed inside it; read it as `[Unknown]` at the first member's
-// declaration rather than expanding the component again.
-fn reentered_scc(
-  members: List(String),
-  function_map: dict.Dict(String, Definition(Function)),
-  context: ImportContext,
-) -> List(CollectedCall) {
-  let span = case members {
-    [first, ..] ->
-      case dict.get(function_map, first) {
-        Ok(definition) -> definition.definition.location
-        Error(Nil) -> Span(0, 0)
-      }
-    [] -> Span(0, 0)
-  }
-  let name = case members {
-    [first, ..] -> first
-    [] -> ""
-  }
-  [
-    plain_call(
-      types.ResolvedCall(
-        name: QualifiedName(module: context.module_path, function: name),
-        span:,
-      ),
-      effect_term.unknown(),
-    ),
-  ]
-}
-
-// One member's share of its component's collapsed analysis: each variant the
-// walk reaches, walked as a callee.
-fn collapsed_member(
-  name: String,
-  acc: List(CollectedCall),
-  scc_set: Set(String),
-  function_map: dict.Dict(String, Definition(Function)),
-  context: ImportContext,
-  knowledge_base: KnowledgeBase,
-  registry: SignatureRegistry,
-  reading: typeinfo.ModuleReading,
-  cache: LocalCache,
-  memo: Memo,
-) -> #(List(CollectedCall), Memo) {
-  case dict.get(function_map, name) {
-    Ok(definition) -> {
-      let #(member_effects, memo) =
-        collect_effects(
-          without_returned_closure(definition.definition),
-          function_map,
-          context,
-          knowledge_base,
-          scc_set,
-          [],
-          registry,
-          reading,
-          FunctionFrame,
-          cache,
-          memo,
-        )
-      #(list.append(acc, member_effects), memo)
-    }
-    Error(Nil) -> #(acc, memo)
   }
 }
 
@@ -12971,18 +11964,8 @@ fn field_value_function(
 fn resolve_field_call(
   field_call: types.FieldCall,
   function: Function,
-  context: ImportContext,
-  knowledge_base: KnowledgeBase,
-  function_map: dict.Dict(String, Definition(Function)),
-  visited: Set(String),
-  reading: typeinfo.ModuleReading,
   call_args: dict.Dict(#(Int, Int), List(types.CallArgument)),
-  caller_param_bounds: List(ParamBound),
-  lexicon: Lexicon,
-  registry: SignatureRegistry,
-  scc_ids: LocalCache,
-  lift_operator_arg: fn(types.ArgumentValue, List(Int), Memo) ->
-    #(Result(EffectTerm, Nil), Memo),
+  values: ValueScope,
   memo: Memo,
 ) -> #(Resolution, Memo) {
   // The value proven wired to this field, if any:
@@ -13000,31 +11983,16 @@ fn resolve_field_call(
       Some(field_value_of_receiver(
         receiver,
         field_call.label,
-        context,
-        knowledge_base,
-        function_map,
-        registry,
+        values.context,
+        values.knowledge_base,
+        values.function_map,
+        values.registry,
       ))
     types.ParameterRoot(..) | types.Untraceable -> None
   }
   case proven {
     Some(Ok(value)) -> {
-      resolve_proven_field(
-        value,
-        field_call,
-        context,
-        knowledge_base,
-        function_map,
-        visited,
-        reading,
-        lexicon,
-        call_args,
-        caller_param_bounds,
-        registry,
-        scc_ids,
-        lift_operator_arg,
-        memo,
-      )
+      resolve_proven_field(value, field_call, call_args, values, memo)
     }
     // A traced receiver that couldn't be followed leaves the field `[Unknown]`.
     Some(Error(Nil)) -> #(
@@ -13037,19 +12005,7 @@ fn resolve_field_call(
       memo,
     )
     None ->
-      resolve_unproven_field(
-        field_call,
-        function,
-        context,
-        knowledge_base,
-        reading,
-        call_args,
-        caller_param_bounds,
-        lexicon,
-        registry,
-        lift_operator_arg,
-        memo,
-      )
+      resolve_unproven_field(field_call, function, call_args, values, memo)
   }
 }
 
@@ -13086,34 +12042,24 @@ fn field_value_of_receiver(
 fn resolve_proven_field(
   value: types.ArgumentValue,
   field_call: types.FieldCall,
-  context: ImportContext,
-  knowledge_base: KnowledgeBase,
-  function_map: dict.Dict(String, Definition(Function)),
-  visited: Set(String),
-  reading: typeinfo.ModuleReading,
-  lexicon: Lexicon,
   call_args: dict.Dict(#(Int, Int), List(types.CallArgument)),
-  caller_param_bounds: List(ParamBound),
-  registry: SignatureRegistry,
-  scc_ids: LocalCache,
-  lift_operator_arg: fn(types.ArgumentValue, List(Int), Memo) ->
-    #(Result(EffectTerm, Nil), Memo),
+  values: ValueScope,
   memo: Memo,
 ) -> #(Resolution, Memo) {
   // A value naming a binding is that binding, never a same-named module
   // function: only a reference no binding covered reads these.
-  let module_functions = set.from_list(dict.keys(function_map))
+  let module_functions = set.from_list(dict.keys(values.function_map))
   let #(field_effect, origin, memo) =
     value_field_effect(
       value,
       module_functions,
-      context,
-      knowledge_base,
-      function_map,
-      visited,
-      registry,
-      reading,
-      scc_ids,
+      values.context,
+      values.knowledge_base,
+      values.function_map,
+      values.visited,
+      values.registry,
+      values.reading,
+      values.cache,
       memo,
     )
   // A field wired to an `@external` whose Gleam body runs carries that body's
@@ -13121,13 +12067,14 @@ fn resolve_proven_field(
   // names the two sources apart too — the origin speaks for the declaration
   // alone. Read off the wired value, which is what the field's effect came
   // from.
-  let wired = field_value_function(value, context.module_path, module_functions)
+  let wired =
+    field_value_function(value, values.context.module_path, module_functions)
   // The same charge a direct call to the wired name is resolved through, so the
   // field call reports the halves and the cause that call reports: the fallback
   // body apart from the declaration, and — where this build reaches no part of
   // the declaration — the reason that says so instead of a source the
   // `[Unknown]` beside it has ruled out.
-  let wired_charge = option.map(wired, foreign_charge(knowledge_base, _))
+  let wired_charge = option.map(wired, foreign_charge(values.knowledge_base, _))
   let wired_fallback = case wired_charge {
     Some(ForeignCharge(resolution:, ..)) -> resolution.fallback
     None -> types.NoFallback
@@ -13138,11 +12085,7 @@ fn resolve_proven_field(
       wired_fallback,
       field_call,
       call_args,
-      knowledge_base,
-      caller_param_bounds,
-      lexicon,
-      registry,
-      lift_operator_arg,
+      values,
       memo,
     )
   // What the proven path records, read off the term after
@@ -13159,7 +12102,7 @@ fn resolve_proven_field(
   // one name cannot have two provenance stories — so this channel reads it off
   // the same predicate the direct one does.
   let undeclared = case wired {
-    Some(name) -> undeclared_external(knowledge_base, name)
+    Some(name) -> undeclared_external(values.knowledge_base, name)
     None -> False
   }
   let resolution = case origin, undeclared {
@@ -13285,39 +12228,32 @@ fn field_bound_resolution(
 fn resolve_unproven_field(
   field_call: types.FieldCall,
   function: Function,
-  context: ImportContext,
-  knowledge_base: KnowledgeBase,
-  reading: typeinfo.ModuleReading,
   call_args: dict.Dict(#(Int, Int), List(types.CallArgument)),
-  caller_param_bounds: List(ParamBound),
-  lexicon: Lexicon,
-  registry: SignatureRegistry,
-  lift_operator_arg: fn(types.ArgumentValue, List(Int), Memo) ->
-    #(Result(EffectTerm, Nil), Memo),
+  values: ValueScope,
   memo: Memo,
 ) -> #(Resolution, Memo) {
   // The canonical receiver — a parameter alias (`let f = options`) resolves
   // through the parameter it stands for — so bound matching, `type`-line lookup,
   // and the field variable all key on the path the bare parameter would use.
   let receiver_object = field_call_receiver(field_call)
-  case field_bound_resolution(field_call, caller_param_bounds) {
+  case field_bound_resolution(field_call, values.bounds) {
     Some(resolution) -> #(resolution, memo)
     None -> {
       let receiver_type =
         typeinfo.receiver_type(
-          reading.expressions,
+          values.reading.expressions,
           field_call.receiver_span.start,
           field_call.receiver_span.end,
         )
         |> option.lazy_or(fn() {
-          syntactic_param_type(function, receiver_object, context)
+          syntactic_param_type(function, receiver_object, values.context)
         })
       // Rule 3: a hand-written `type Type.field` line, resolved by the
       // receiver's nominal type.
       let declared =
         declared_type_field(
-          knowledge_base,
-          declared_type_field_keys(receiver_type, context.module_path),
+          values.knowledge_base,
+          declared_type_field_keys(receiver_type, values.context.module_path),
           field_call.label,
         )
       case declared {
@@ -13328,11 +12264,7 @@ fn resolve_unproven_field(
               types.NoFallback,
               field_call,
               call_args,
-              knowledge_base,
-              caller_param_bounds,
-              lexicon,
-              registry,
-              lift_operator_arg,
+              values,
               memo,
             )
           // The line answered, so an `Unknown` its own term does not state came
@@ -13347,7 +12279,12 @@ fn resolve_unproven_field(
           #(substituted(looked_up, term), memo)
         }
         None ->
-          resolve_undeclared_field(field_call, receiver_type, context, memo)
+          resolve_undeclared_field(
+            field_call,
+            receiver_type,
+            values.context,
+            memo,
+          )
       }
     }
   }
@@ -13519,12 +12456,7 @@ fn resolve_field_effect(
   fallback: types.FallbackDisposition(EffectTerm),
   field_call: types.FieldCall,
   call_args: dict.Dict(#(Int, Int), List(types.CallArgument)),
-  knowledge_base: KnowledgeBase,
-  caller_param_bounds: List(ParamBound),
-  lexicon: Lexicon,
-  registry: SignatureRegistry,
-  lift_operator_arg: fn(types.ArgumentValue, List(Int), Memo) ->
-    #(Result(EffectTerm, Nil), Memo),
+  values: ValueScope,
   memo: Memo,
 ) -> #(EffectTerm, types.FallbackDisposition(EffectTerm), Memo) {
   // An *operator*-valued field — a single closure field lifted to `λp. …`, or a
@@ -13538,9 +12470,9 @@ fn resolve_field_effect(
     apply_field_operator(
       field_effect.effects,
       call_args_for(call_args, field_call.span),
-      knowledge_base,
-      caller_param_bounds,
-      lexicon,
+      values.knowledge_base,
+      values.bounds,
+      values.lexicon,
     ),
     fallback,
     memo,
@@ -13559,11 +12491,8 @@ fn resolve_field_effect(
           source,
           field_effect.bounds,
           args,
-          knowledge_base,
-          caller_param_bounds,
-          lexicon,
-          registry,
-          lift_operator_arg,
+          values.registry,
+          values,
           memo,
         )
       let bind = fn(term) {
@@ -13698,6 +12627,36 @@ pub fn classify_typed(
   }
 }
 
+// `classify_typed` on each target's own reading of the module, where it was read
+// on several one at a time, over the targets the Gleam body of `definition`
+// runs on: those that build it, less those its `@external` attributes hand to
+// foreign code. Their answer where they all give one, else undecided, naming
+// the first target whose reading differs. The merged reading's answer where it
+// was read once, or where no target's reading builds the body.
+fn classify_on_each_target(
+  access_span: Span,
+  definition: Definition(Function),
+  reading: typeinfo.ModuleReading,
+) -> TypedClassification {
+  let foreign = extract.declared_targets(definition)
+  let each =
+    list.filter_map(reading.by_target, fn(one) {
+      use <- bool.guard(set.contains(foreign, one.target), Error(Nil))
+      case classify_typed(access_span, definition.definition, one.evidence) {
+        Undecided(DefinitionDropped) -> Error(Nil)
+        classified -> Ok(#(one.target, classified))
+      }
+    })
+  case each {
+    [] -> classify_typed(access_span, definition.definition, reading.evidence)
+    [#(_, first), ..rest] ->
+      case list.find(rest, fn(entry) { entry.1 != first }) {
+        Ok(#(target, _)) -> Undecided(ReadOtherwiseOn(target))
+        Error(Nil) -> first
+      }
+  }
+}
+
 // One `girard.Resolution` as a classification. Only the two kinds that name a
 // call target answer; the rest keep their kind as the reason.
 fn resolved_classification(
@@ -13761,7 +12720,7 @@ pub fn classify_module(
     module_import_context(module, module_path, knowledge_base, package_targets)
   list.flat_map(module.functions, fn(definition) {
     classify_definition(
-      definition.definition,
+      definition,
       module_path,
       definition_imports(
         context,
@@ -13778,13 +12737,14 @@ pub fn classify_module(
 // `collect_effects` runs it over — so the classification compared is the one
 // charged, joined back on the call span each row carries.
 pub fn classify_definition(
-  function: Function,
+  definition: Definition(Function),
   module_path: String,
   context: ImportContext,
   reading: typeinfo.ModuleReading,
 ) -> List(ClassificationCheck) {
+  let function = definition.definition
   let result = extract.extract_function_calls(function, context)
-  let split = split_shadowed_field_calls(result.field, reading, function)
+  let split = split_shadowed_field_calls(result.field, reading, definition)
   let moved =
     list.fold(split.module_reads, dict.new(), fn(acc, call) {
       dict.insert(acc, extract.span_key(call.span), call.name.module)
@@ -13798,7 +12758,8 @@ pub fn classify_definition(
     })
   list.map(result.ambiguous, fn(row) {
     let graded = graded_classification(row, moved, undecided)
-    let typed = classify_typed(row.site.access_span, function, reading.evidence)
+    let typed =
+      classify_on_each_target(row.site.access_span, definition, reading)
     ClassificationCheck(
       module: module_path,
       function: function.name,
@@ -13958,10 +12919,10 @@ pub type UndecidedShadowedCall {
 pub fn split_shadowed_field_calls(
   field_calls: List(types.FieldCall),
   reading: typeinfo.ModuleReading,
-  function: Function,
+  owner: Definition(Function),
 ) -> ShadowedSplit {
   use split, call <- list.fold_right(field_calls, ShadowedSplit([], [], []))
-  case shadowed_module_read(call, function, reading) {
+  case shadowed_module_read(call, owner, reading) {
     ReadsTheModule(name:) ->
       ShadowedSplit(..split, module_reads: [
         types.ResolvedCall(name:, span: call.span),
@@ -13997,14 +12958,13 @@ pub fn split_shadowed_field_calls(
 // receiver with no nominal type. Each charges `[Unknown]` and keeps its reason.
 fn shadowed_module_read(
   call: types.FieldCall,
-  function: Function,
+  owner: Definition(Function),
   reading: typeinfo.ModuleReading,
 ) -> ShadowedReading {
   case call.shadowed_module {
     None -> ReadsTheField
     Some(shadowed) -> {
-      let resolved =
-        classify_typed(call.access_span, function, reading.evidence)
+      let resolved = classify_on_each_target(call.access_span, owner, reading)
       case resolved {
         ProvedModuleCall(module:, name:)
           if module == shadowed && name == call.label

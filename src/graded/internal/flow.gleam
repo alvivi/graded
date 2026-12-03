@@ -5,17 +5,19 @@
 // summary may spend. The walk of a value expression reads the checker through a
 // `Walker`, the same way the latent language reads a `Host`.
 
-import glance.{type Statement}
+import glance.{type Span, type Statement}
 import gleam/bool
 import gleam/dict.{type Dict}
 import gleam/int
 import gleam/list
 import gleam/option.{type Option, None, Some}
 import gleam/result
+import gleam/set
 import graded/internal/effect_term
 import graded/internal/latent.{type Form, type Summary}
 import graded/internal/types.{
   type ArgumentValue, type CallArgument, type EffectTerm, type QualifiedName,
+  type Widening, RoundsExhausted, TermsExhausted, WorkExhausted,
 }
 
 // What a summary is of.
@@ -44,24 +46,17 @@ pub type Entry(call) {
   Entry(calls: List(call), summary: Summary)
 }
 
-// Why a summary widened to `[Unknown]`.
-pub type Widening {
-  // Its recursive component did not settle within the round bound.
-  RoundsExhausted
-  // Its computation spent the work its top-level summary is allowed.
-  WorkExhausted
-}
-
 // How many rounds a recursive component iterates before every member widens.
-pub const round_bound = 16
+pub const round_bound = 64
+
+// How many term nodes a recursive component's head may grow to, at least,
+// before every member widens: the larger of this and 16 times the size its
+// first round computed.
+const term_bound = 1024
 
 // How much work one top-level summary may spend: a call collected, a value
-// substituted, joined, projected or activated, each counted by its size.
-pub const work_bound = 100_000
-
-// How deep an argument value is kept in an instantiation's key; deeper
-// positions read `[Unknown]`, in the key and in what is computed from it.
-pub const depth_bound = 12
+// substituted, joined or activated, each counted by its size.
+pub const work_bound = 50_000
 
 pub opaque type Table(call) {
   Table(
@@ -85,19 +80,13 @@ pub opaque type Table(call) {
     allowance: Int,
     // The lowest open depth a member that ran out of allowance read.
     exhausted_low: Int,
-    instances: Dict(#(Key, List(Form)), #(EffectTerm, Form)),
     counts: Counts,
   )
 }
 
 // What the table did, for the measurements.
 pub type Counts {
-  Counts(
-    rounds: Int,
-    instantiated: Int,
-    instances_reused: Int,
-    widened: List(#(Key, Widening)),
-  )
+  Counts(rounds: Int, widened: List(#(Key, Widening)))
 }
 
 const no_depth = 1_000_000_000
@@ -114,8 +103,7 @@ pub fn new_table() -> Table(call) {
     changed: False,
     allowance: work_bound,
     exhausted_low: no_depth,
-    instances: dict.new(),
-    counts: Counts(0, 0, 0, []),
+    counts: Counts(0, []),
   )
 }
 
@@ -129,19 +117,18 @@ pub type Access(call, state) {
 }
 
 // How a summary is computed, and what stands for it while it is not yet known
-// and once it cannot be. A component whose members' entries hold whatever
-// head reached them, `keeps_members`, settles every member with its head;
+// and once it cannot be. A component whose members share one answer,
+// `keeps_members`, settles every member with its head, each to the view
+// `member` takes of every member's calls beside its own entry;
 // any other settles its head alone, and a member is computed again as a head
-// of its own when something outside asks for it. Inside such a component a
-// member's settled entry, made under another head, does not answer:
-// `settled_answers` is false for a reader in the callee's own component.
+// of its own when something outside asks for it.
 pub type Solver(call, state) {
   Solver(
     compute: fn(state) -> #(Entry(call), state),
     pending: Entry(call),
     widened: fn(Widening) -> Entry(call),
     keeps_members: Bool,
-    settled_answers: Bool,
+    member: fn(Key, Entry(call), Entry(call)) -> Entry(call),
   )
 }
 
@@ -163,11 +150,11 @@ pub fn summary(
   solver: Solver(call, state),
 ) -> #(Read(call), state) {
   let table = access.get(state)
-  let settled = case solver.settled_answers {
-    True -> dict.get(table.settled, key)
-    False -> Error(Nil)
-  }
-  case settled, dict.get(table.open, key), dict.get(table.provisional, key) {
+  case
+    dict.get(table.settled, key),
+    dict.get(table.open, key),
+    dict.get(table.provisional, key)
+  {
     Ok(entry), _, _ -> #(Read(entry, False), state)
     Error(Nil), Ok(#(depth, entry)), _ -> #(
       Read(entry, True),
@@ -216,7 +203,8 @@ fn solve(
       allowance: work_bound,
       exhausted_low: no_depth,
     )
-  iterate(key, depth, start, 0, access.put(state, table), access, solver, outer)
+  let state = access.put(state, table)
+  iterate(key, depth, start, 0, 0, state, access, solver, outer)
 }
 
 fn iterate(
@@ -224,6 +212,7 @@ fn iterate(
   depth: Int,
   start: Int,
   rounds: Int,
+  cap: Int,
   state: state,
   access: Access(call, state),
   solver: Solver(call, state),
@@ -232,6 +221,11 @@ fn iterate(
   let table = access.get(state)
   let state = access.put(state, Table(..table, changed: False))
   let #(entry, state) = solver.compute(state)
+  let size = effect_term.size(entry.summary.cost)
+  let cap = case rounds {
+    0 -> int.max(term_bound, 16 * size)
+    _ -> cap
+  }
   let table = access.get(state)
   let table =
     Table(
@@ -243,8 +237,19 @@ fn iterate(
     Ok(#(_, previous)) -> previous
     Error(Nil) -> solver.pending
   }
-  let moved = entry != previous || { table.changed && table.low == depth }
-  case table.low < depth, exhausted {
+  let same = same_entry(entry, previous)
+  let moved = !same || { table.changed && table.low == depth }
+  let widening = case
+    exhausted,
+    moved && rounds + 1 >= round_bound,
+    moved && size > cap
+  {
+    True, _, _ -> Ok(WorkExhausted)
+    False, True, _ -> Ok(RoundsExhausted)
+    False, False, True -> Ok(TermsExhausted)
+    False, False, False -> Error(Nil)
+  }
+  case table.low < depth, widening {
     // A member of a component whose head is further up: read at this value
     // until the head settles, and computed again with it.
     True, _ -> {
@@ -254,7 +259,7 @@ fn iterate(
           ..closed(table, key, depth, outer),
           provisional: dict.insert(table.provisional, key, #(start, low, entry)),
           low: int.min(outer.low, low),
-          changed: outer.changed || table.changed || entry != previous,
+          changed: outer.changed || table.changed || !same,
           exhausted_low: case exhausted {
             True -> int.min(outer.exhausted_low, low)
             False -> outer.exhausted_low
@@ -262,40 +267,26 @@ fn iterate(
         )
       #(entry, access.put(state, table))
     }
-    False, True ->
+    False, Ok(why) ->
       settle_widened(
         key,
         depth,
         start,
-        WorkExhausted,
+        why,
         table,
         state,
         access,
         solver,
         outer,
       )
-    False, False ->
-      case moved, rounds + 1 >= round_bound {
-        False, _ -> #(
-          entry,
-          access.put(
-            state,
-            settle(key, entry, depth, start, table, solver, outer),
-          ),
-        )
-        True, True ->
-          settle_widened(
-            key,
-            depth,
-            start,
-            RoundsExhausted,
-            table,
-            state,
-            access,
-            solver,
-            outer,
-          )
-        True, False -> {
+    False, Error(Nil) ->
+      case moved {
+        False -> {
+          let #(entry, table) =
+            settle(key, entry, depth, start, table, solver, outer)
+          #(entry, access.put(state, table))
+        }
+        True -> {
           let members = members_since(table, start)
           let table =
             Table(
@@ -303,7 +294,7 @@ fn iterate(
               open: dict.insert(table.open, key, #(depth, entry)),
               provisional: unsettled_members(table, start),
               seeds: list.fold(members, table.seeds, fn(acc, member) {
-                dict.insert(acc, member.0, member.1)
+                dict.insert(acc, member.0, member.2)
               }),
               low: no_depth,
             )
@@ -312,6 +303,7 @@ fn iterate(
             depth,
             start,
             rounds + 1,
+            cap,
             access.put(state, table),
             access,
             solver,
@@ -332,25 +324,48 @@ fn settle(
   table: Table(call),
   solver: Solver(call, state),
   outer: Outer,
-) -> Table(call) {
-  let members = members_since(table, start)
-  let settled = case solver.keeps_members {
-    True ->
-      list.fold(members, table.settled, fn(acc, member) {
-        dict.insert(acc, member.0, member.1)
-      })
-    False -> table.settled
+) -> #(Entry(call), Table(call)) {
+  let members =
+    members_since(table, start)
+    |> list.map(fn(member) { #(member.0, member.1, converged(member.2)) })
+  let entry = converged(entry)
+  let #(entry, settled) = case solver.keeps_members {
+    True -> {
+      let whole =
+        Entry(
+          list.sort(members, fn(left, right) { int.compare(left.1, right.1) })
+            |> list.flat_map(fn(member) { { member.2 }.calls })
+            |> list.append(entry.calls, _)
+            |> list.unique,
+          entry.summary,
+        )
+      #(
+        solver.member(key, whole, entry),
+        list.fold(members, table.settled, fn(acc, member) {
+          dict.insert(acc, member.0, solver.member(member.0, whole, member.2))
+        }),
+      )
+    }
+    False -> #(entry, table.settled)
   }
-  let settled = case solver.settled_answers {
-    True -> dict.insert(settled, key, entry)
-    False -> settled
-  }
-  Table(
-    ..closed(table, key, depth, outer),
-    settled:,
-    provisional: unsettled_members(table, start),
-    seeds: dict.drop(table.seeds, list.map(members, fn(m) { m.0 })),
+  #(
+    entry,
+    Table(
+      ..closed(table, key, depth, outer),
+      settled: dict.insert(settled, key, entry),
+      provisional: unsettled_members(table, start),
+      seeds: dict.drop(table.seeds, list.map(members, fn(m) { m.0 })),
+    ),
   )
+}
+
+// Whether two rounds reached the same entry: the same summary, and the same
+// calls in whatever order they were collected.
+fn same_entry(left: Entry(call), right: Entry(call)) -> Bool {
+  left.summary.params == right.summary.params
+  && left.summary.cost == right.summary.cost
+  && latent.agree(left.summary.result, right.summary.result)
+  && set.from_list(left.calls) == set.from_list(right.calls)
 }
 
 // Every member of the component `key` heads widened, settled, and the reason
@@ -373,7 +388,7 @@ fn settle_widened(
       members,
       dict.insert(table.settled, key, widened),
       fn(acc, member) {
-        let #(name, entry) = member
+        let #(name, _, entry) = member
         dict.insert(
           acc,
           name,
@@ -403,11 +418,25 @@ fn settle_widened(
   #(widened, access.put(state, table))
 }
 
+// An entry with no provisional bottom left in what it returns.
+fn converged(entry: Entry(call)) -> Entry(call) {
+  Entry(
+    ..entry,
+    summary: latent.Summary(
+      ..entry.summary,
+      result: latent.converged(entry.summary.result),
+    ),
+  )
+}
+
 // The members computed since `start`, with their entries.
-fn members_since(table: Table(call), start: Int) -> List(#(Key, Entry(call))) {
+fn members_since(
+  table: Table(call),
+  start: Int,
+) -> List(#(Key, Int, Entry(call))) {
   dict.fold(table.provisional, [], fn(acc, member, value) {
     case value.0 > start {
-      True -> [#(member, value.2), ..acc]
+      True -> [#(member, value.0, value.2), ..acc]
       False -> acc
     }
   })
@@ -440,134 +469,24 @@ fn unsettled_members(
   dict.filter(table.provisional, fn(_, value) { value.0 <= start })
 }
 
-// Spend `units` of the allowance of the summary being computed.
+// Spend `units` of the allowance of the summary being computed. Outside any
+// summary's computation nothing is spent.
 pub fn spend(state: state, units: Int, access: Access(call, state)) -> state {
   let table = access.get(state)
+  use <- bool.guard(when: table.depth == 0, return: state)
   access.put(state, Table(..table, allowance: table.allowance - units))
 }
 
-// Whether the summary being computed has spent its allowance.
+// Whether the summary being computed has spent its allowance: it widens once
+// its round ends, so nothing it reads after has to be complete.
 pub fn exhausted(state: state, access: Access(call, state)) -> Bool {
-  access.get(state).allowance <= 0
-}
-
-// A summary applied to argument values, read once per summary and arguments:
-// the arguments are kept to the depth bound, and the application computed
-// from what is kept, so the memoized answer holds for every argument the key
-// stands for. The work is the requester's; an application that ran out of it
-// is answered `[Unknown]` and not kept.
-pub fn instance(
-  key: Key,
-  args: List(Form),
-  state: state,
-  access: Access(call, state),
-  apply: fn(List(Form), state) -> #(EffectTerm, Form, state),
-) -> #(EffectTerm, Form, state) {
-  let kept = list.map(args, within(_, depth_bound))
   let table = access.get(state)
-  case dict.get(table.instances, #(key, kept)) {
-    Ok(#(cost, result)) -> #(
-      cost,
-      result,
-      access.put(
-        state,
-        Table(
-          ..table,
-          counts: Counts(
-            ..table.counts,
-            instances_reused: table.counts.instances_reused + 1,
-          ),
-        ),
-      ),
-    )
-    Error(Nil) -> {
-      let state =
-        spend(state, list.fold(kept, 1, fn(n, arg) { n + size(arg) }), access)
-      case exhausted(state, access) {
-        True -> #(effect_term.unknown(), latent.Unknown(None), state)
-        False -> {
-          let #(cost, result, state) = apply(kept, state)
-          let table = kept_instance(access.get(state), key, kept, cost, result)
-          #(cost, result, access.put(state, table))
-        }
-      }
-    }
-  }
+  table.depth > 0 && table.allowance <= 0
 }
 
-// The table with an application kept, where its requester still had work
-// left when it finished.
-fn kept_instance(
-  table: Table(call),
-  key: Key,
-  kept: List(Form),
-  cost: EffectTerm,
-  result: Form,
-) -> Table(call) {
-  use <- bool.guard(when: table.allowance <= 0, return: table)
-  Table(
-    ..table,
-    instances: dict.insert(table.instances, #(key, kept), #(cost, result)),
-    counts: Counts(..table.counts, instantiated: table.counts.instantiated + 1),
-  )
-}
-
-// A value with every position past `depth` read as `[Unknown]`.
-pub fn within(form: Form, depth: Int) -> Form {
-  use <- bool.guard(when: depth <= 0, return: latent.Unknown(None))
-  let inner = within(_, depth - 1)
-  case form {
-    latent.Alt(members) -> latent.Alt(list.map(members, inner))
-    latent.Tuple(elements) -> latent.Tuple(list.map(elements, inner))
-    latent.Data(constructor:, fields:) ->
-      latent.Data(constructor, list.map(fields, inner))
-    latent.Views(callable:, carried:, origin:) ->
-      latent.Views(
-        option.map(callable, inner),
-        option.map(carried, inner),
-        origin,
-      )
-    latent.Closure(site:, summary:) ->
-      latent.Closure(
-        site,
-        latent.Summary(..summary, result: inner(summary.result)),
-      )
-    latent.Proj(of:, position:) -> latent.Proj(inner(of), position)
-    latent.Applied(of:, args:) ->
-      latent.Applied(inner(of), list.map(args, inner))
-    latent.Free
-    | latent.Never
-    | latent.Pending
-    | latent.Ref(..)
-    | latent.Bounded(_)
-    | latent.Unknown(_)
-    | latent.Var(_) -> form
-  }
-}
-
-// How many forms a value holds, for the work it costs to handle.
-pub fn size(form: Form) -> Int {
-  case form {
-    latent.Alt(members)
-    | latent.Tuple(members)
-    | latent.Data(fields: members, ..) ->
-      list.fold(members, 1, fn(n, member) { n + size(member) })
-    latent.Views(callable:, carried:, ..) -> {
-      let part = fn(form) { option.map(form, size) |> option.unwrap(0) }
-      1 + part(callable) + part(carried)
-    }
-    latent.Closure(summary:, ..) -> 1 + size(summary.result)
-    latent.Proj(of:, ..) -> 1 + size(of)
-    latent.Applied(of:, args:) ->
-      list.fold(args, 1 + size(of), fn(n, arg) { n + size(arg) })
-    latent.Free
-    | latent.Never
-    | latent.Pending
-    | latent.Ref(..)
-    | latent.Bounded(_)
-    | latent.Unknown(_)
-    | latent.Var(_) -> 1
-  }
+// Whether the summary `key` names is settled.
+pub fn settled(state: state, key: Key, access: Access(call, state)) -> Bool {
+  dict.has_key(access.get(state).settled, key)
 }
 
 // The walk of a value expression
@@ -577,6 +496,11 @@ pub type Walker(state) {
   Walker(
     // The target the walk reads on.
     target: String,
+    // Whether the type of the expression written at a span is proven to hold
+    // no function on every target that compiles it.
+    free: fn(Span, state) -> #(Bool, state),
+    // Whether what calling the function written at a span returns is.
+    free_result: fn(Span, state) -> #(Bool, state),
     // The module's own function a reference no binding covered names, where
     // there is one.
     local: fn(String) -> Option(QualifiedName),
@@ -588,50 +512,70 @@ pub type Walker(state) {
     // A capture's value: the closure calling its target with its fixed
     // arguments, which are evaluated at each application.
     capture: fn(ArgumentValue, state) -> #(Form, state),
+    // A join past the join bound collapsed.
+    collapse: fn(Form, state) -> #(Form, state),
     // A call's result: the callee applied to its arguments' values.
-    call: fn(QualifiedName, List(CallArgument), state) -> #(Form, state),
-    // A constructor used as a function.
-    constructor: fn(state) -> #(Form, state),
+    call: fn(QualifiedName, List(CallArgument), Span, state) -> #(Form, state),
+    // Data, as the reader of data values reads it.
+    data: fn(ArgumentValue, Span, state) -> #(Form, state),
   )
 }
 
-// The value an argument expression holds, for the function values in it: a
-// reference by name, a parameter by its variable, a closure or capture by its
-// summary, a choice as the join of its options, and a call by what its callee
-// returns. Data is read by the older reader until the walk reaches it.
+// The value an expression written at `span` holds, for the function values in
+// it: nothing where its type is proven to hold none; a reference by name, a
+// parameter by its variable, a closure or capture by its summary, a choice as
+// the join of its options, a call by what its callee returns; anything else
+// as the reader of data values reads it.
 pub fn value_of(
   value: ArgumentValue,
+  span: Span,
   walker: Walker(state),
   state: state,
 ) -> #(Form, state) {
+  let #(free, state) = walker.free(span, state)
+  use <- bool.guard(when: free, return: #(latent.Free, state))
   case value {
-    types.FunctionRef(name:) -> #(latent.Ref(name, walker.target), state)
+    types.FunctionRef(name:) -> {
+      let #(free_result, state) = walker.free_result(span, state)
+      #(latent.Ref(name, walker.target, free_result), state)
+    }
     types.LocalRef(name:, scope: types.ModuleDefinition) ->
       case walker.local(name) {
-        Some(name) -> #(latent.Ref(name, walker.target), state)
+        Some(name) -> {
+          let #(free_result, state) = walker.free_result(span, state)
+          #(latent.Ref(name, walker.target, free_result), state)
+        }
         None -> #(latent.Unknown(None), state)
       }
     types.LocalRef(name:, scope:) ->
       case walker.parameter(name, scope) {
         Some(variable) -> #(latent.Var(variable), state)
-        None -> #(latent.Unknown(None), state)
+        None -> walker.data(value, span, state)
       }
     types.Closure(params:, captures:, body:) ->
       walker.closure(params, captures, body, state)
     types.Capture(..) -> walker.capture(value, state)
-    types.Choice(options:) ->
-      list.fold(options, #(latent.Never, state), fn(acc, option) {
-        let #(joined, state) = acc
-        let #(form, state) = value_of(option, walker, state)
-        #(latent.join(joined, form), state)
-      })
+    types.Choice(options:) -> {
+      let #(state, forms) =
+        list.map_fold(options, state, fn(state, option) {
+          let #(form, state) = value_of(option, span, walker, state)
+          #(state, form)
+        })
+      walker.collapse(latent.join_all(forms), state)
+    }
     types.ReturnedOperator(callee:, args:) | types.CallResult(callee:, args:) ->
-      walker.call(callee, args, state)
-    types.ConstructorRef -> walker.constructor(state)
+      walker.call(callee, args, span, state)
+    types.ConstructorRef -> #(
+      latent.Closure(
+        -1,
+        latent.Summary([], effect_term.pure(), latent.Unknown(None)),
+      ),
+      state,
+    )
     types.ReceiverPath(..)
     | types.Constructed(..)
     | types.Updated(..)
     | types.Composite(..)
-    | types.OtherExpression -> #(latent.Unknown(None), state)
+    | types.OtherExpression -> walker.data(value, span, state)
   }
 }
