@@ -5,6 +5,7 @@
 import girard
 import glance
 import gleam/dict
+import gleam/int
 import gleam/list
 import gleam/option.{type Option, None, Some}
 import gleam/set
@@ -156,6 +157,18 @@ fn parameter(name: String, variable: String, kind: types.BoundKind) {
 }
 
 // The tiers, in precedence order
+
+// Two ground effect sets join to their union, the empty set and `Unknown`
+// included.
+pub fn ground_carried_effects_join_to_their_union_test() {
+  latent.escape(latent.Callback(
+    cost: labels(["Stdout"]),
+    result: Carries(labels(["Unknown"])),
+  ))
+  |> should.equal(Carries(labels(["Stdout", "Unknown"])))
+  latent.escape(latent.Callback(cost: labels([]), result: Carries(labels([]))))
+  |> should.equal(Carries(labels([])))
+}
 
 pub fn a_function_free_shape_carries_nothing_test() {
   tables()
@@ -868,4 +881,153 @@ pub fn values_at_no_site_are_each_read_test() {
     span(1),
   )
   |> should.equal(Carries(labels(["Stdout", "Unknown"])))
+}
+
+// The latent language, over a host that answers named functions from a table
+
+fn form_host() -> latent.Host(Int) {
+  latent.Host(
+    apply_ref: fn(name: types.QualifiedName, _target, args, steps) {
+      case name.function {
+        "loud" -> #(labels(["Stdout"]), latent.Free, steps + 1)
+        _ -> {
+          let #(escaped, steps) =
+            latent.deep(latent.Tuple(args), form_host(), steps)
+          #(escaped, latent.Unknown(None), steps + 1)
+        }
+      }
+    },
+    deep_ref: fn(name: types.QualifiedName, _target, steps) {
+      case name.function {
+        "loud" -> #(labels(["Stdout"]), steps + 1)
+        _ -> #(effect_term.pure(), steps + 1)
+      }
+    },
+    print_ref: fn(name: types.QualifiedName, _target, _positions, steps) {
+      case name.function {
+        "loud" -> #(labels(["Stdout"]), steps)
+        _ -> #(effect_term.pure(), steps)
+      }
+    },
+    apply_var: fn(name, _args, steps) { #(TVar(name), steps) },
+    var_term: TVar,
+    deep_var: TVar,
+  )
+}
+
+fn ref(name: String) -> latent.Form {
+  latent.Ref(QualifiedName("app", name), "erlang")
+}
+
+fn param(var: String, name: String, positions: List(Int)) -> latent.Parameter {
+  latent.Parameter(var:, name:, positions:)
+}
+
+// `fn(cb) { cb(); io.println(..) }`, returning what calling `cb` returns.
+fn calls_back() -> latent.Form {
+  latent.Closure(
+    1,
+    latent.Summary(
+      [param("$cb", "cb", [])],
+      TUnion([TVar("$cb"), labels(["Stdout"])]),
+      latent.Applied(latent.Var("$cb"), []),
+    ),
+  )
+}
+
+pub fn a_join_keeps_callables_of_different_forms_apart_test() {
+  latent.join(latent.Never, ref("loud")) |> should.equal(ref("loud"))
+  latent.join(latent.Pending, latent.Free) |> should.equal(latent.Free)
+  latent.join(ref("loud"), ref("quiet"))
+  |> should.equal(latent.Alt([ref("loud"), ref("quiet")]))
+  let views = latent.Views(Some(ref("loud")), None, None)
+  latent.join(views, latent.Views(None, Some(latent.Free), None))
+  |> should.equal(
+    latent.Alt([views, latent.Views(None, Some(latent.Free), None)]),
+  )
+  list.repeat(Nil, latent.join_bound + 1)
+  |> list.index_map(fn(_, n) { latent.Var("v" <> int.to_string(n)) })
+  |> latent.join_all
+  |> should.equal(latent.Unknown(None))
+}
+
+pub fn closures_join_in_lockstep_over_their_parameters_test() {
+  let other =
+    latent.Closure(
+      2,
+      latent.Summary([param("$k", "k", [])], TVar("$k"), latent.Free),
+    )
+  let assert latent.Closure(1, summary) = latent.join(calls_back(), other)
+  summary.cost
+  |> should.equal(
+    effect_term.normalize(TUnion([labels(["Stdout"]), TVar("$cb")])),
+  )
+}
+
+pub fn a_projection_reads_the_position_or_stays_symbolic_test() {
+  latent.project(latent.Tuple([latent.Free, ref("loud")]), 1)
+  |> should.equal(ref("loud"))
+  latent.project(latent.Views(Some(ref("loud")), None, None), 0)
+  |> should.equal(latent.Unknown(None))
+  latent.project(latent.Var("x"), 2)
+  |> should.equal(latent.Proj(latent.Var("x"), 2))
+  latent.substitute(
+    latent.Proj(latent.Var("x"), 0),
+    latent.Bindings(
+      dict.from_list([#("x", latent.Tuple([ref("loud")]))]),
+      dict.new(),
+    ),
+  )
+  |> should.equal(ref("loud"))
+}
+
+pub fn applying_a_closure_substitutes_its_parameters_test() {
+  let #(cost, result, _) =
+    latent.apply(calls_back(), [ref("loud")], form_host(), 0)
+  cost |> should.equal(labels(["Stdout"]))
+  result |> should.equal(latent.Applied(ref("loud"), []))
+  // An argument left out reads `[Unknown]`.
+  let #(cost, _, _) = latent.apply(calls_back(), [], form_host(), 0)
+  effect_term.to_effect_set(cost)
+  |> should.equal(types.from_labels(["Stdout", "Unknown"]))
+}
+
+pub fn an_alt_is_applied_member_by_member_test() {
+  let #(cost, _, _) =
+    latent.apply(
+      latent.Alt([calls_back(), ref("loud")]),
+      [ref("quiet")],
+      form_host(),
+      0,
+    )
+  cost |> should.equal(labels(["Stdout"]))
+}
+
+pub fn deep_reads_a_carried_view_before_a_callable_one_test() {
+  let callable = latent.Views(Some(ref("loud")), None, None)
+  latent.deep(callable, form_host(), 0).0 |> should.equal(labels(["Stdout"]))
+  latent.deep(
+    latent.Views(Some(ref("loud")), Some(latent.Free), None),
+    form_host(),
+    0,
+  ).0
+  |> should.equal(effect_term.pure())
+  latent.deep(latent.Views(None, None, None), form_host(), 0).0
+  |> should.equal(effect_term.unknown())
+  effect_term.to_effect_set(latent.deep(calls_back(), form_host(), 0).0)
+  |> should.equal(types.from_labels(["Stdout", "Unknown"]))
+}
+
+pub fn a_closure_prints_as_an_operator_over_its_callback_positions_test() {
+  latent.print(calls_back(), [0], form_host(), 0).0
+  |> should.equal(TAbs(
+    "cb",
+    effect_term.normalize(TUnion([labels(["Stdout"]), TVar("cb")])),
+  ))
+  latent.print(calls_back(), [], form_host(), 0).0
+  |> should.equal(
+    effect_term.normalize(TUnion([labels(["Stdout"]), TVar("cb")])),
+  )
+  latent.print(latent.Unknown(None), [0], form_host(), 0).0
+  |> should.equal(effect_term.unknown())
 }
