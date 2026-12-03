@@ -662,13 +662,16 @@ field with an `assume` line, which is the trusted form for a field graded cannot
 follow.
 
 **A `where returns` clause whose operator cannot be derived.** The clause is
-verified against the operator the function's body hands back. Deriving one needs
-a return type annotation and a returned value that resolves to a function; a
-function missing either leaves the assertion undecided.
+verified against the operator the function's body hands back, over the callback
+positions of the function it returns: read from the written return type, else
+from the type girard inferred on every target that builds the function. A
+function whose return type is neither written nor inferred as a function, or
+whose returned value does not resolve to one graded can follow, leaves the
+assertion undecided.
 
 ```gleam
-pub fn wrap(f) {                // no return type annotation
-  fn() { f() }
+pub fn pick(x) {                // returns a type variable: no function type
+  x
 }
 ```
 
@@ -680,8 +683,8 @@ channel unions effect sets, so the clause has to contain the declaration and the
 fallback's own returned operator separately — either half missing leaves it
 unproved.
 
-**How to avoid these** — annotate the producer's return type, or declare what a
-foreign producer returns with `assume <name> where returns : <operator>`.
+**How to avoid these** — give the producer a function return type, or declare
+what a foreign producer returns with `assume <name> where returns : <operator>`.
 
 ## 9. A callback typed through another module's alias
 

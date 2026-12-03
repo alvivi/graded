@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- A function that returns a function gets its `where returns` clause from
+  what its body hands back whether or not its return type is written: the
+  returned function's callback positions come from the written type, else
+  from the type girard inferred on every target that builds the function.
+  `check proj.named : [] where returns : [Stdout]` over
+  `pub fn named() { ffi.print }` was unproved for want of a return type
+  annotation and now holds, a false clause is a violation, and a caller
+  applying the result, `named()()`, is charged `[Stdout]` where it read
+  `[Unknown]`. A clause over a function whose return type is neither written
+  nor inferred as a function, or whose result graded cannot follow, stays
+  unproved.
+
 ### Fixed
 
 - A positional construction of a type defined once per target with `@target`

@@ -36,16 +36,15 @@ import graded/internal/types.{
   Disagree, DotlessReturnsClauseWarning, EffectAnnotation, Effects, Field,
   FieldArityViolation, FieldAssumeOrigin, FieldBoundList, FieldNotAnnotated,
   FieldReturnsClause, FieldSiteViolation, FunctionSkipped,
-  MeaninglessBoundWarning, NoKnownEffects, NoResolutionAtSpan,
-  NoReturnAnnotation, NoTypedEvidence, NonCallableFieldCheckWarning,
-  NonCallableReturnViolation, NotACallTarget, ParamBound, ProvedFieldCall,
-  ProvedModuleCall, QualifiedName, ReceiverNotNominal, ReceiverTypeUnknown,
-  ReceiverTypeUnresolved, ResolutionMismatch, ReturnIsNotAFunction,
-  ReturnsClauseViolation, StaleFunctionAssumeWarning, StaleReturnsClauseWarning,
-  SyntaxModule, TUnion, TVar, TypeSelectedModule,
-  UnboundAssumeTermVariableWarning, UnbuiltExternal, UncalledFactory,
-  UnclosedReturnsClauseWarning, UnconstructedFieldCheckWarning, Undecided,
-  UndecidedShadowed, UndeclaredExternal, UndeclaredForeignReturn,
+  MeaninglessBoundWarning, NoKnownEffects, NoResolutionAtSpan, NoTypedEvidence,
+  NonCallableFieldCheckWarning, NonCallableReturnViolation, NotACallTarget,
+  ParamBound, ProvedFieldCall, ProvedModuleCall, QualifiedName,
+  ReceiverNotNominal, ReceiverTypeUnknown, ReceiverTypeUnresolved,
+  ResolutionMismatch, ReturnIsNotAFunction, ReturnsClauseViolation,
+  StaleFunctionAssumeWarning, StaleReturnsClauseWarning, SyntaxModule, TUnion,
+  TVar, TypeSelectedModule, UnboundAssumeTermVariableWarning, UnbuiltExternal,
+  UncalledFactory, UnclosedReturnsClauseWarning, UnconstructedFieldCheckWarning,
+  Undecided, UndecidedShadowed, UndeclaredExternal, UndeclaredForeignReturn,
   UnderivableReturnedOperator, UngroundReturnsClauseWarning,
   UnkeyedEffectsShapeWarning, UnknownClauseWarning, UnmatchedCheckWarning,
   UnmatchedFieldAssumeWarning, UnmatchedFieldBoundWarning,
@@ -292,15 +291,16 @@ fn infer_definition(
         memo,
       )
       let #(returned, memo) =
-        compute_returned_operator(
+        callable_view(
+          module_scope(
+            function_map,
+            context,
+            knowledge_base,
+            registry,
+            reading,
+            cache,
+          ),
           definition.definition,
-          context,
-          function_map,
-          knowledge_base,
-          set.new(),
-          registry,
-          reading,
-          cache,
           memo,
         )
       let #(pairs, memo) =
@@ -2098,15 +2098,16 @@ fn fallback_operators_on(
           knowledge_base,
           memo,
         )
-        compute_returned_operator(
+        callable_view(
+          module_scope(
+            function_map,
+            context,
+            knowledge_base,
+            registry,
+            reading,
+            cache,
+          ),
           definition.definition,
-          context,
-          function_map,
-          knowledge_base,
-          set.new(),
-          registry,
-          reading,
-          cache,
           memo,
         )
       }
@@ -3287,11 +3288,9 @@ fn unproved_cause_clause(cause: UnprovedCause) -> String {
 
 fn underivable_clause(reason: ReturnedOperatorReason) -> String {
   case reason {
-    NoReturnAnnotation ->
-      "the function carries no return type annotation, so the operator it hands back cannot be derived from source"
     ReturnIsNotAFunction -> "its return type is not a function type"
     UnresolvedReturnTail ->
-      "the value it returns does not resolve to a function graded can follow"
+      "the value it returns does not resolve to a function graded can follow, or its return type is neither written nor inferred"
   }
 }
 
@@ -6118,15 +6117,16 @@ fn check_returns_clause(
               context.package_targets,
             )
           let #(computed, memo) =
-            compute_returned_operator(
+            callable_view(
+              module_scope(
+                function_map,
+                context,
+                knowledge_base,
+                registry,
+                reading,
+                cache,
+              ),
               function_definition.definition,
-              context,
-              function_map,
-              knowledge_base,
-              set.new(),
-              registry,
-              reading,
-              cache,
               memo,
             )
           #(
@@ -6157,9 +6157,6 @@ fn weigh_returned_operator(
       }
     Error(ReturnIsNotAFunction) -> [
       NonCallableReturnViolation(function:, declared:),
-    ]
-    Error(NoReturnAnnotation) -> [
-      unproved_clause(function, NoReturnAnnotation),
     ]
     Error(UnresolvedReturnTail) -> [
       unproved_clause(function, UnresolvedReturnTail),
@@ -6237,15 +6234,16 @@ fn foreign_returns_clause(
               context.package_targets,
             )
           let #(computed, memo) =
-            compute_returned_operator(
+            callable_view(
+              module_scope(
+                function_map,
+                context,
+                knowledge_base,
+                registry,
+                reading,
+                cache,
+              ),
               function_definition.definition,
-              context,
-              function_map,
-              knowledge_base,
-              set.new(),
-              registry,
-              reading,
-              cache,
               memo,
             )
           case computed {
@@ -6479,7 +6477,17 @@ fn collect_effects(
     list.any(calls, fn(call) {
       unresolved_at_site(call.resolution.term, in_scope)
     })
-  case unresolved, effects.structural_baseline_view(knowledge_base) {
+  case
+    unresolved
+    && same_bound_arguments(
+      function_map,
+      context,
+      knowledge_base,
+      registry,
+      view.modules,
+    ),
+    effects.structural_baseline_view(knowledge_base)
+  {
     True, Some(#(baseline, _modules)) -> {
       let #(baseline_calls, baseline_memo) =
         collect_view_effects(
@@ -6502,6 +6510,38 @@ fn collect_effects(
     }
     False, _ | True, None -> #(calls, memo)
   }
+}
+
+// Whether every call the module's functions make binds each bound of its
+// callee's line to the same argument under the signatures this run read as
+// under the baseline's, which lacks the newly loaded `modules`. Where a bound
+// picks another argument there, the baseline reads another parameter, and its
+// answer is no evidence about this one.
+fn same_bound_arguments(
+  function_map: dict.Dict(String, Definition(Function)),
+  context: ImportContext,
+  knowledge_base: KnowledgeBase,
+  registry: SignatureRegistry,
+  modules: Set(String),
+) -> Bool {
+  let baseline = signatures.without_modules(registry, modules)
+  let span_of = option.map(_, fn(arg: types.CallArgument) { arg.span })
+  dict.values(function_map)
+  |> list.all(fn(definition) {
+    let found = extract.extract_function_calls(definition.definition, context)
+    list.all(found.resolved, fn(call) {
+      let args =
+        dict.get(found.call_args, #(call.span.start, call.span.end))
+        |> result.unwrap([])
+      let active = signatures.lookup(registry, call.name)
+      let other = signatures.lookup(baseline, call.name)
+      effects.lookup_param_bounds(knowledge_base, call.name)
+      |> list.all(fn(bound) {
+        span_of(match_argument(active, bound.name, args).1)
+        == span_of(match_argument(other, bound.name, args).1)
+      })
+    })
+  })
 }
 
 // `with_view` applied to the memo's baseline view, where it holds one of the
@@ -7295,63 +7335,6 @@ fn absorbing_operator(positions: List(Int), body: EffectTerm) -> EffectTerm {
   list.fold(positions, body, fn(body, position) {
     types.TAbs("_rec" <> int.to_string(position), body)
   })
-}
-
-// What a call to `function` returns while its returned operator is computed up
-// the stack: its returns marker applied to its callback parameters, which the
-// call site binds to its arguments. A producer with no callback parameter
-// returns what it returns whatever it is passed, which the computation up the
-// stack already gathers: pure over the callback positions of its returned
-// function type. `Error(Nil)` when the return type is absent or not a function.
-fn recursive_returned_operator(
-  function: Function,
-  cache: LocalCache,
-) -> Result(EffectTerm, Nil) {
-  use return_type <- result.try(option.to_result(function.return, Nil))
-  use positions <- result.map(signatures.returned_callback_positions(
-    return_type,
-    cache.fn_alias_types,
-  ))
-  case cached_callback_params(function, cache) {
-    [] -> pure_operator(positions)
-    params ->
-      list.fold(
-        params,
-        TVar(returns_marker(function.name)),
-        fn(operator, param) { types.TApp(operator, TVar(param)) },
-      )
-  }
-}
-
-// `operator`, the returned operator computed for `function` over its callback
-// parameters `params` (as their sentinels), with each call back into the
-// computation resolved: the least fixed point over those calls, iterated from
-// the pure operator over `positions`.
-fn resolved_returns(
-  operator: EffectTerm,
-  function: String,
-  params: List(String),
-  positions: List(Int),
-) -> EffectTerm {
-  let marker = returns_marker(function)
-  use <- bool.guard(
-    when: !set.contains(effect_term.free_vars(operator), marker),
-    return: operator,
-  )
-  let summary =
-    recursion_fixpoint(
-      marker,
-      list.map(params, sentinel_of),
-      operator,
-      pure_operator(positions),
-      absorbing_operator(positions, effect_term.unknown()),
-      growth_bound(operator, marker),
-      0,
-    )
-  effect_term.normalize(effect_term.subst(
-    operator,
-    dict.from_list([#(marker, summary)]),
-  ))
 }
 
 // Recover a first-order closure's body effect from its lifted operator by
@@ -9783,24 +9766,27 @@ fn resolve_returned_operator(
   let #(lookup, memo) = case callee.module {
     "" ->
       case
-        set.contains(visited, returns_key(callee.function)),
         local_definition(
           function_map,
           callee.function,
           walk_targets(context, knowledge_base),
         )
       {
-        False, NativeDefinition(definition) -> {
+        NativeDefinition(definition) -> {
           let #(computed, memo) =
-            compute_returned_operator(
+            callable_view(
+              ValueScope(
+                ..module_scope(
+                  function_map,
+                  context,
+                  knowledge_base,
+                  registry,
+                  reading,
+                  cache,
+                ),
+                visited:,
+              ),
               definition.definition,
-              context,
-              function_map,
-              knowledge_base,
-              set.insert(visited, returns_key(callee.function)),
-              registry,
-              reading,
-              cache,
               memo,
             )
           #(
@@ -9810,14 +9796,6 @@ fn resolve_returned_operator(
             memo,
           )
         }
-        // A producer whose returned operator is already being computed up the
-        // stack: what it returns for this call's arguments is the summary that
-        // computation is reaching.
-        True, NativeDefinition(definition) -> #(
-          recursive_returned_operator(definition.definition, cache)
-            |> result.map(fn(op) { #(op, effects.Fresh, None) }),
-          memo,
-        )
         // A same-module `@external`: there is no body to compute a summary
         // from, so the only thing that can say what it hands back is a
         // declaration. Extraction keys a bare reference with no module, so the
@@ -9828,11 +9806,11 @@ fn resolve_returned_operator(
         // name is value-opaque, so the gated lookup can answer here only with a
         // `Declared` summary — no same-module `Fresh` or `Foreign` one leaks
         // through it.
-        _, ForeignDefinition -> #(
+        ForeignDefinition -> #(
           knowledge_base_operator(knowledge_base, producer_key(callee, context)),
           memo,
         )
-        _, NoLocalDefinition -> #(Error(Nil), memo)
+        NoLocalDefinition -> #(Error(Nil), memo)
       }
     _ -> #(knowledge_base_operator(knowledge_base, callee), memo)
   }
@@ -10031,73 +10009,6 @@ fn bind_producer_params(
   #(effect_term.normalize(effect_term.subst(operator, bindings)), memo)
 }
 
-// Compute the operator a function returns, for the returned-operator KB and for
-// same-module on-demand resolution: classify its return expression and lift it
-// with the callback positions of its declared return type. `Error` carries
-// which step of the gate failed, because the three are not one outcome: only a
-// return type that is provably not a function proves the function returns no
-// operator, while a missing annotation or an unresolvable tail leave the
-// question open.
-//
-// The producer's own operator parameters are seeded both as caller bounds (so a
-// returned bare parameter, `fn wrap(base) { base }`, resolves to its variable)
-// and as *ambient operators* (so a returned closure that calls a parameter,
-// `fn traced(action) { fn(cb) { action(cb) } }`, builds `action(cb)`). The
-// result may therefore be **polymorphic** in those parameters — they're bound to
-// the producer call's arguments at `resolve_returned_operator`.
-fn compute_returned_operator(
-  function: Function,
-  context: ImportContext,
-  function_map: dict.Dict(String, Definition(Function)),
-  knowledge_base: KnowledgeBase,
-  visited: Set(String),
-  registry: SignatureRegistry,
-  reading: typeinfo.ModuleReading,
-  cache: LocalCache,
-  memo: Memo,
-) -> #(Result(EffectTerm, ReturnedOperatorReason), Memo) {
-  let #(returned, memo) =
-    compute_view_returned_operator(
-      function,
-      context,
-      function_map,
-      knowledge_base,
-      visited,
-      registry,
-      reading,
-      cache,
-      memo,
-    )
-  use view <- with_view_in_reach(memo, context, #(returned, memo))
-  let in_scope = named_function_params(function)
-  case
-    unresolved_return(returned, in_scope),
-    effects.structural_baseline_view(knowledge_base)
-  {
-    True, Some(#(baseline, _modules)) -> {
-      let #(baseline_returned, baseline_memo) =
-        compute_view_returned_operator(
-          function,
-          view.context,
-          function_map,
-          baseline,
-          visited,
-          signatures.without_modules(registry, view.modules),
-          reading,
-          view.cache,
-          view.memo,
-        )
-      let memo =
-        Memo(..memo, baseline: Some(BaselineView(..view, memo: baseline_memo)))
-      case unresolved_return(baseline_returned, in_scope) {
-        True -> #(returned, memo)
-        False -> #(baseline_returned, memo)
-      }
-    }
-    False, _ | True, None -> #(returned, memo)
-  }
-}
-
 // Whether a producer's returned operator carries `[Unknown]`, a refused or
 // absent one included.
 fn unresolved_return(
@@ -10107,152 +10018,6 @@ fn unresolved_return(
   case returned {
     Ok(operator) -> unresolved_operator(operator, in_scope)
     Error(_) -> True
-  }
-}
-
-fn compute_view_returned_operator(
-  function: Function,
-  context: ImportContext,
-  function_map: dict.Dict(String, Definition(Function)),
-  knowledge_base: KnowledgeBase,
-  visited: Set(String),
-  registry: SignatureRegistry,
-  reading: typeinfo.ModuleReading,
-  cache: LocalCache,
-  memo: Memo,
-) -> #(Result(EffectTerm, ReturnedOperatorReason), Memo) {
-  let context = body_imports(context, knowledge_base)
-  // Gate on the return type being *a function* (so there's something to record
-  // when called), not specifically operator-shaped — a first-order returned
-  // function (`fn make() -> fn() -> Nil`) carries a latent effect too. The
-  // callback positions may be empty (a first-order return has no callbacks);
-  // `returned_callback_positions` errors only when the return isn't a function.
-  let gated = {
-    use return_type <- result.try(option.to_result(
-      function.return,
-      NoReturnAnnotation,
-    ))
-    use positions <- result.try(
-      signatures.returned_callback_positions(return_type, cache.fn_alias_types)
-      |> result.replace_error(ReturnIsNotAFunction),
-    )
-    use value <- result.try(
-      extract.return_value(function, context)
-      |> result.replace_error(UnresolvedReturnTail),
-    )
-    Ok(#(positions, value))
-  }
-  case gated {
-    Error(reason) -> #(Error(reason), memo)
-    Ok(#(positions, value)) -> {
-      let producer_operators =
-        signatures.operator_param_shapes(function, cache.fn_alias_types)
-      // Every callback parameter of the producer, canonically — girard's
-      // included, so a producer whose callback carries no `fn(...)` annotation
-      // is abstracted over here as the walk abstracted over it. Covers both
-      // seed origins S1 (producer_bounds) and S3 (ambient ops).
-      let ordered_params = cached_callback_params(function, cache)
-      let producer_params = set.from_list(ordered_params)
-      // Fix D S1: seed the producer's params as sentinels (`$op$name`) rather than
-      // self-referential, so a residual leaked var of the same name cannot merge
-      // with a genuine producer param before rename-back.
-      let producer_bounds = list.map(ordered_params, sentinel_bound)
-      let lexicon = frame_lexicon(function, FunctionFrame)
-      let lift =
-        build_lift_operator_arg(
-          context,
-          function_map,
-          knowledge_base,
-          visited,
-          registry,
-          reading,
-          producer_operators,
-          lexicon.binders,
-          producer_params,
-          cache,
-        )
-      let #(operator, memo) =
-        operator_term_for_argument(
-          value,
-          positions,
-          knowledge_base,
-          producer_bounds,
-          lexicon,
-          registry,
-          lift,
-          memo,
-        )
-      // Fix D steps 3+4: ground every non-sentinel free var (bare residual or any
-      // dotted var) to [Unknown], then rename sentinels back to real param names —
-      // so the summary's free vars ⊆ the producer's fn-typed params by construction.
-      let operator =
-        resolved_returns(operator, function.name, ordered_params, positions)
-        |> collapse_and_rename_back(producer_params, visited)
-      #(compute_returned_operator_result(operator), memo)
-    }
-  }
-}
-
-// Fix D steps 3+4. Ground every free var that is not a producer *sentinel* to
-// [Unknown] — a bare residual left by an unresolvable inner call, and any dotted
-// var (no consumer discharges a summary's field var across a producer call) —
-// then rename the sentinels back to the producer's real parameter names for
-// serialization and consumer name-matching. After this the summary's free vars ⊆
-// the producer's fn-typed params, the invariant the completion path relies on.
-fn collapse_and_rename_back(
-  operator: EffectTerm,
-  producer_params: Set(String),
-  visited: Set(String),
-) -> EffectTerm {
-  let sentinels =
-    producer_params |> set.to_list() |> list.map(sentinel_of) |> set.from_list()
-  let collapsed =
-    ground_vars(
-      operator,
-      effect_term.free_vars(operator)
-        |> set.difference(sentinels)
-        |> set.filter(fn(variable) { !owned_up_the_stack(variable, visited) }),
-    )
-  let rename =
-    producer_params
-    |> set.to_list()
-    |> list.map(fn(p) { #(sentinel_of(p), TVar(p)) })
-    |> dict.from_list()
-  effect_term.normalize(effect_term.subst(collapsed, rename))
-}
-
-// Classify the lifted return value into the operator a producer records.
-fn compute_returned_operator_result(
-  operator: EffectTerm,
-) -> Result(EffectTerm, ReturnedOperatorReason) {
-  // Record the operator a producer returns:
-  //   - an abstraction (`λcb. …`, possibly polymorphic in the producer's
-  //     params), a bare operator parameter returned directly (`TVar`, the
-  //     identity `fn wrap(base) { base }`), or a *union* of these (a producer
-  //     that returns one of several operators through a branch). Their free
-  //     vars are bound to the producer call's arguments by
-  //     `resolve_returned_operator`, and a bound union distributes on application.
-  //   - a ground *latent effect* (`TLabels`/`TTop`) — a first-order returned
-  //     function, whose effect of *being called* is its body. Applying it (with
-  //     no callback arguments) yields this effect directly. A pure-[Unknown]
-  //     latent is dropped: it carries no information and resolution falls back
-  //     to [Unknown] anyway.
-  //   - an application still polymorphic in a producer parameter (`op(cb)` in a
-  //     returned zero-argument closure, `TApp(op, …)`): it β-reduces once `op` is
-  //     bound to the producer call's argument. Only a *ground* stuck application
-  //     (no free vars left to bind) is unusable.
-  case operator {
-    types.TAbs(_, _) | types.TVar(_) | types.TUnion(_) -> Ok(operator)
-    types.TLabels(_) | types.TTop ->
-      case operator == effect_term.unknown() {
-        True -> Error(UnresolvedReturnTail)
-        False -> Ok(operator)
-      }
-    types.TApp(_, _) ->
-      case effect_term.is_ground(operator) {
-        True -> Error(UnresolvedReturnTail)
-        False -> Ok(operator)
-      }
   }
 }
 
@@ -10692,9 +10457,9 @@ fn summary_key(subject: flow.Subject, memo: Memo) -> flow.Key {
   flow.Key(subject:, target: string.join(target, ","), view: memo.view)
 }
 
-// The summary of the module's own function `name`, where its body answers for
-// its callers: `None` for a name a declaration answers for, and for a name the
-// module does not define.
+// The summary of the module's own Gleam function `name`: `None` for a name the
+// module does not define or defines as foreign code. A declaration answering
+// for its callers' cost does not take its result away.
 fn function_summary(
   scope: ValueScope,
   name: String,
@@ -10708,18 +10473,6 @@ fn function_summary(
     )
   {
     NativeDefinition(definition) -> {
-      let #(declares, memo) =
-        declares_for_callers(
-          definition,
-          scope.context,
-          scope.function_map,
-          scope.knowledge_base,
-          scope.registry,
-          scope.reading,
-          scope.cache,
-          memo,
-        )
-      use <- bool.guard(when: declares, return: #(None, memo))
       let params = summary_parameters(definition.definition, scope.cache)
       let solver =
         flow.Solver(
@@ -10851,6 +10604,8 @@ fn function_entry(
     Ok(value) -> value_form(inner, value, memo)
     Error(Nil) -> #(latent.Unknown(None), memo)
   }
+  let memo =
+    flow.spend(memo, list.length(calls) + flow.size(result), summaries_access())
   #(
     flow.Entry(
       list.unique(calls),
@@ -11000,6 +10755,12 @@ fn closure_form(
           Some(tail) -> value_form(inner, tail.value, memo)
           None -> #(latent.Unknown(None), memo)
         }
+        let memo =
+          flow.spend(
+            memo,
+            list.length(calls) + flow.size(result),
+            summaries_access(),
+          )
         #(flow.Entry([], latent.Summary(parameters, cost, result)), memo)
       },
       pending: flow.Entry(
@@ -11260,9 +11021,28 @@ fn print_ref(
   positions: List(Int),
   memo: Memo,
 ) -> #(EffectTerm, Memo) {
-  let local = case name.module == scope.context.module_path {
-    True -> function_summary(scope, name.function, memo)
-    False -> #(None, memo)
+  let local = case
+    name.module == scope.context.module_path,
+    dict.get(scope.function_map, name.function)
+  {
+    True, Ok(definition) -> {
+      let #(declares, memo) =
+        declares_for_callers(
+          definition,
+          scope.context,
+          scope.function_map,
+          scope.knowledge_base,
+          scope.registry,
+          scope.reading,
+          scope.cache,
+          memo,
+        )
+      case declares {
+        True -> #(None, memo)
+        False -> function_summary(scope, name.function, memo)
+      }
+    }
+    _, _ -> #(None, memo)
   }
   case local, dict.get(scope.function_map, name.function) {
     #(Some(read), memo), Ok(definition) -> {
@@ -11315,24 +11095,64 @@ fn print_ref(
 }
 
 // What a function hands back as the operator its `where returns` clause
-// states: its summary's result over the callback positions of its return type,
-// its parameters spelled as callers bind them and every other variable read as
-// `[Unknown]`.
+// states: its summary's result over the callback positions of the function it
+// returns, its parameters spelled as callers bind them and every other
+// variable read as `[Unknown]`. The positions come from the written return
+// type, else from the type every target that builds the function inferred for
+// it. Three outcomes: an operator; a return type proven not to be a function,
+// which proves no operator is handed back; and a result graded cannot follow
+// or a return type it cannot read, which leaves the question open. Where that
+// question stays open and the module reads without the newly loaded packages,
+// that reading answers when it resolves.
 fn callable_view(
   scope: ValueScope,
   function: Function,
   memo: Memo,
 ) -> #(Result(EffectTerm, ReturnedOperatorReason), Memo) {
-  let positions = case function.return {
-    Some(return_type) ->
-      signatures.returned_callback_positions(
-        return_type,
-        scope.cache.fn_alias_types,
-      )
-      |> result.replace_error(ReturnIsNotAFunction)
-    None -> Error(NoReturnAnnotation)
+  let #(computed, memo) = callable_view_on(scope, function, memo)
+  use view <- with_view_in_reach(memo, scope.context, #(computed, memo))
+  let in_scope = named_function_params(function)
+  case
+    unresolved_return(computed, in_scope)
+    && same_bound_arguments(
+      scope.function_map,
+      scope.context,
+      scope.knowledge_base,
+      scope.registry,
+      view.modules,
+    ),
+    effects.structural_baseline_view(scope.knowledge_base)
+  {
+    True, Some(#(baseline, _modules)) -> {
+      let #(counterpart, baseline_memo) =
+        callable_view_on(
+          ValueScope(
+            ..scope,
+            knowledge_base: baseline,
+            context: view.context,
+            cache: view.cache,
+            registry: signatures.without_modules(scope.registry, view.modules),
+          ),
+          function,
+          view.memo,
+        )
+      let memo =
+        Memo(..memo, baseline: Some(BaselineView(..view, memo: baseline_memo)))
+      case unresolved_return(counterpart, in_scope) {
+        True -> #(computed, memo)
+        False -> #(counterpart, memo)
+      }
+    }
+    False, _ | True, None -> #(computed, memo)
   }
-  case positions {
+}
+
+fn callable_view_on(
+  scope: ValueScope,
+  function: Function,
+  memo: Memo,
+) -> #(Result(EffectTerm, ReturnedOperatorReason), Memo) {
+  case returned_positions(scope, function, memo) {
     Error(reason) -> #(Error(reason), memo)
     Ok(positions) -> {
       let #(read, memo) = function_summary(scope, function.name, memo)
@@ -11359,84 +11179,128 @@ fn published_result(
   let renamed =
     list.map(summary.params, fn(param) { #(param.var, TVar(param.name)) })
     |> dict.from_list
+  // Every other variable is grounded before the parameters take their
+  // spellings, so one spelled like a parameter is not taken for it.
   let published =
-    effect_term.normalize(effect_term.subst(term, renamed))
-    |> collapse_phantom_vars(
-      set.from_list(list.map(summary.params, fn(param) { param.name })),
+    collapse_phantom_vars(
+      term,
+      set.from_list(list.map(summary.params, fn(param) { param.var })),
     )
-  #(compute_returned_operator_result(published), memo)
+    |> effect_term.subst(renamed)
+    |> effect_term.normalize
+  #(published_operator(published), memo)
 }
 
-// Each public function's returned operator as today's computation states it
-// and as its summary does, side by side.
-@internal
-pub fn callable_views(
-  module: Module,
-  module_path: String,
+// The callback positions of the function `function` returns: its written
+// return type's, else the type each target that builds it inferred, which
+// must agree. A target building it that typed nothing leaves them unknown.
+fn returned_positions(
+  scope: ValueScope,
+  function: Function,
+  memo: Memo,
+) -> Result(List(Int), ReturnedOperatorReason) {
+  case function.return {
+    Some(return_type) ->
+      signatures.returned_callback_positions(
+        return_type,
+        scope.cache.fn_alias_types,
+      )
+      |> result.replace_error(ReturnIsNotAFunction)
+    None ->
+      case
+        typeinfo.read_schemes_at(
+          scope.reading,
+          function.location.start,
+          function.location.end,
+        )
+        |> list.filter(fn(entry) {
+          case memo.targets {
+            Some(targets) -> set.contains(targets, entry.0)
+            None -> True
+          }
+        })
+        |> list.map(fn(entry) { scheme_positions(entry.1) })
+        |> list.unique
+      {
+        [single] -> single
+        _ -> Error(UnresolvedReturnTail)
+      }
+  }
+}
+
+// The callback positions of the function a scheme's function returns: proven
+// not to be one where it returns a named type or a tuple, unknown where the
+// target declined the definition or returns a type variable.
+fn scheme_positions(
+  read: Option(typeinfo.ReadScheme),
+) -> Result(List(Int), ReturnedOperatorReason) {
+  case read {
+    Some(typeinfo.ReadScheme(
+      scheme: girard.Scheme(type_: girard.Fn(return:, ..), ..),
+      ..,
+    )) ->
+      case return {
+        girard.Fn(arguments:, ..) ->
+          Ok(
+            list.index_map(arguments, fn(argument, index) { #(argument, index) })
+            |> list.filter_map(fn(entry) {
+              case entry.0 {
+                girard.Fn(..) -> Ok(entry.1)
+                girard.Named(..) | girard.Tuple(..) | girard.Var(..) ->
+                  Error(Nil)
+              }
+            }),
+          )
+        girard.Named(..) | girard.Tuple(..) -> Error(ReturnIsNotAFunction)
+        girard.Var(..) -> Error(UnresolvedReturnTail)
+      }
+    Some(_) | None -> Error(UnresolvedReturnTail)
+  }
+}
+
+// The operator a producer records: an abstraction, a bare parameter, a union
+// of them, an application a parameter heads, or the latent effect of a
+// returned function that takes no callback. An effect that is all `[Unknown]`,
+// or an application nothing can reduce, is no operator.
+fn published_operator(
+  operator: EffectTerm,
+) -> Result(EffectTerm, ReturnedOperatorReason) {
+  case operator {
+    types.TAbs(_, _) | types.TVar(_) | types.TUnion(_) -> Ok(operator)
+    types.TLabels(_) | types.TTop ->
+      case operator == effect_term.unknown() {
+        True -> Error(UnresolvedReturnTail)
+        False -> Ok(operator)
+      }
+    types.TApp(_, _) ->
+      case effect_term.is_ground(operator) {
+        True -> Error(UnresolvedReturnTail)
+        False -> Ok(operator)
+      }
+  }
+}
+
+// The value scope of a whole module's walk: no parameter in scope.
+fn module_scope(
+  function_map: dict.Dict(String, Definition(Function)),
+  context: ImportContext,
   knowledge_base: KnowledgeBase,
   registry: SignatureRegistry,
   reading: typeinfo.ModuleReading,
-  package_targets: types.PackageTargets,
-) -> List(
-  #(
-    String,
-    Result(EffectTerm, ReturnedOperatorReason),
-    Result(EffectTerm, ReturnedOperatorReason),
-  ),
-) {
-  let ModuleContext(context:, cache:, function_map:) =
-    module_context(
-      module,
-      module_path,
-      knowledge_base,
-      reading,
-      package_targets,
-    )
-  let memo =
-    module_memo(module, module_path, knowledge_base, reading, package_targets)
-  public_definitions(module, function_map)
-  |> list.filter(fn(definition) {
-    !foreign_definition(definition, package_targets)
-  })
-  |> list.map_fold(memo, fn(memo, definition) {
-    let #(row, memo) = {
-      use knowledge_base, memo <- walk_body(
-        definition,
-        package_targets,
-        knowledge_base,
-        memo,
-      )
-      let #(old, memo) =
-        compute_returned_operator(
-          definition.definition,
-          context,
-          function_map,
-          knowledge_base,
-          set.new(),
-          registry,
-          reading,
-          cache,
-          memo,
-        )
-      let scope =
-        ValueScope(
-          function_map:,
-          context:,
-          knowledge_base:,
-          registry:,
-          reading:,
-          cache:,
-          bounds: [],
-          lexicon: empty_lexicon(),
-          operators: dict.new(),
-          visited: set.new(),
-        )
-      let #(new, memo) = callable_view(scope, definition.definition, memo)
-      #(#(definition.definition.name, old, new), memo)
-    }
-    #(memo, row)
-  })
-  |> fn(pair) { pair.1 }
+  cache: LocalCache,
+) -> ValueScope {
+  ValueScope(
+    function_map:,
+    context:,
+    knowledge_base:,
+    registry:,
+    reading:,
+    cache:,
+    bounds: [],
+    lexicon: empty_lexicon(),
+    operators: dict.new(),
+    visited: set.new(),
+  )
 }
 
 // Whether every free variable of a `where returns` clause is a real callback
@@ -12164,32 +12028,9 @@ fn recursion_marker(function: String) -> String {
   "<recursion:" <> function <> ">"
 }
 
-// The variable what `function` returns is stated through until the computation
-// of its returned operator resolves it.
-fn returns_marker(function: String) -> String {
-  "<returns:" <> function <> ">"
-}
-
 fn is_recursion_marker(name: String) -> Bool {
   string.starts_with(name, "<recursion:")
   || string.starts_with(name, "<returns:")
-}
-
-// What marks `function`'s returned operator as being computed up the stack,
-// beside the walked functions' own names.
-fn returns_key(function: String) -> String {
-  "<returns>" <> function
-}
-
-// Whether `variable` is the marker of a call back into a function, or into a
-// producer's returned operator, whose walk up the stack resolves it.
-fn owned_up_the_stack(variable: String, visited: Set(String)) -> Bool {
-  case variable {
-    "<recursion:" <> rest -> set.contains(visited, string.drop_end(rest, 1))
-    "<returns:" <> rest ->
-      set.contains(visited, returns_key(string.drop_end(rest, 1)))
-    _ -> False
-  }
 }
 
 // The function an entry of the walked set names.

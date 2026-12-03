@@ -53,11 +53,11 @@ pub type Widening {
 }
 
 // How many rounds a recursive component iterates before every member widens.
-pub const round_bound = 24
+pub const round_bound = 16
 
 // How much work one top-level summary may spend: a call collected, a value
 // substituted, joined, projected or activated, each counted by its size.
-pub const work_bound = 400_000
+pub const work_bound = 100_000
 
 // How deep an argument value is kept in an instantiation's key; deeper
 // positions read `[Unknown]`, in the key and in what is computed from it.
@@ -93,8 +93,6 @@ pub opaque type Table(call) {
 // What the table did, for the measurements.
 pub type Counts {
   Counts(
-    computed: Int,
-    reused: Int,
     rounds: Int,
     instantiated: Int,
     instances_reused: Int,
@@ -117,7 +115,7 @@ pub fn new_table() -> Table(call) {
     allowance: work_bound,
     exhausted_low: no_depth,
     instances: dict.new(),
-    counts: Counts(0, 0, 0, 0, 0, []),
+    counts: Counts(0, 0, 0, []),
   )
 }
 
@@ -170,16 +168,7 @@ pub fn summary(
     False -> Error(Nil)
   }
   case settled, dict.get(table.open, key), dict.get(table.provisional, key) {
-    Ok(entry), _, _ -> #(
-      Read(entry, False),
-      access.put(
-        state,
-        Table(
-          ..table,
-          counts: Counts(..table.counts, reused: table.counts.reused + 1),
-        ),
-      ),
-    )
+    Ok(entry), _, _ -> #(Read(entry, False), state)
     Error(Nil), Ok(#(depth, entry)), _ -> #(
       Read(entry, True),
       access.put(state, Table(..table, low: int.min(table.low, depth))),
@@ -247,11 +236,7 @@ fn iterate(
   let table =
     Table(
       ..table,
-      counts: Counts(
-        ..table.counts,
-        computed: table.counts.computed + 1,
-        rounds: table.counts.rounds + 1,
-      ),
+      counts: Counts(..table.counts, rounds: table.counts.rounds + 1),
     )
   let exhausted = table.allowance <= 0 || table.exhausted_low <= depth
   let previous = case dict.get(table.open, key) {

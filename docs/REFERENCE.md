@@ -297,8 +297,10 @@ within the defining module.
 On an `effects` line it is written by `graded infer` and regenerated with the
 line — don't edit it by hand. Every variable it mentions is a callback parameter
 of the line's own bound list; one that names anything else is ignored and
-flagged, and the returned function resolves to `[Unknown]`. No clause is written
-for an `@external`.
+flagged, and the returned function resolves to `[Unknown]`. The clause is
+written wherever the function's return type is a function — written in the
+source or inferred — and what it returns resolves, a return type annotation not
+required. No clause is written for an `@external`.
 
 On an `assume` line it is a declaration: what an `@external` producer hands
 back, hand-written and never regenerated. The effects clause before it is
@@ -316,16 +318,23 @@ list, while a foreign decorator writes
 invoking the returned closure is charged its argument's actual effects.
 
 On a `check` line the clause is an assertion `graded check` verifies: the operator
-it declares must contain the one the function's body hands back. Four outcomes,
-because a derivation that failed is not proof of a false assertion:
+it declares must contain the one the function's body hands back. The operator is
+the function's summary — what calling the function it returns costs — over that
+function's callback positions, read from the written return type or, where none
+is written, from the type girard inferred for it on every target that builds it.
+Four outcomes, because a derivation that failed is not proof of a false
+assertion:
 
 - The operator is derived and the clause contains it — the check holds.
 - The operator is derived and the clause does not contain it — a violation.
-- The function's return type is annotated and is provably not a function — a
-  violation. The clause describes something the function never hands back.
-- No operator could be derived — the function carries no return type annotation,
-  or its returned value does not resolve — the line is **unproved**, reported
-  beside the violations and worded as graded's own limit.
+- The function's return type is written, or inferred, as something that is not a
+  function — a violation. The clause describes something the function never
+  hands back.
+- No operator could be derived — the return type is neither written nor inferred
+  as a function, or the returned value does not resolve, or its summary widened
+  — the line is **unproved**, reported beside the violations and worded as
+  graded's own limit. A missing proof is never an empty operator checked
+  successfully.
 
 A **foreign** producer is the fifth case. Only its foreign implementation decides
 what it returns, so an `assume … where returns` declaration is what the clause is

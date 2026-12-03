@@ -2,23 +2,15 @@
 // calls others, and its summary is its labels with every callee's cost. A
 // call into a function still being computed is a call back.
 
-import glance
-import gleam/dict
 import gleam/int
 import gleam/list
 import gleam/option.{None}
-import gleam/result
 import gleam/set
 import gleeunit/should
-import graded
-import graded/internal/checker
 import graded/internal/effect_term
 import graded/internal/flow
 import graded/internal/latent
-import graded/internal/signatures
-import graded/internal/typeinfo
 import graded/internal/types.{TLabels, TUnion}
-import support
 
 type Table =
   flow.Table(String)
@@ -202,69 +194,4 @@ fn panic_solver() -> flow.Solver(String, Table) {
     keeps_members: True,
     settled_answers: True,
   )
-}
-
-// Summaries beside today's returned operators, over the producer shapes a
-// module writes: each public producer's callable view must agree.
-const producers =
-  "
-import gleam/io
-
-fn loud() -> Nil { io.println(\"x\") }
-
-pub fn reference() -> fn() -> Nil { loud }
-
-pub fn closure() -> fn() -> Nil { fn() { loud() } }
-
-pub fn decorator(action: fn(fn() -> Nil) -> Nil) -> fn(fn() -> Nil) -> Nil {
-  fn(cb) { action(cb) }
-}
-
-pub fn identity(base: fn() -> Nil) -> fn() -> Nil { base }
-
-pub fn chosen(flag: Bool) -> fn() -> Nil {
-  case flag {
-    True -> loud
-    False -> fn() { Nil }
-  }
-}
-
-pub fn recursive(n: Int) -> fn() -> Nil {
-  case n {
-    0 -> loud
-    _ -> recursive(n - 1)
-  }
-}
-
-pub fn captured() -> fn(Int) -> Nil { apply(loud, _) }
-
-fn apply(f: fn() -> Nil, _n: Int) -> Nil { f() }
-
-pub fn nested() -> fn() -> Nil { closure() }
-
-pub fn count() -> Int { 1 }
-"
-
-pub fn summaries_agree_with_todays_returned_operators_test() {
-  let assert Ok(module) = glance.module(producers)
-  let reading =
-    graded.build_type_index(
-      dict.from_list([#("app", #("app.gleam", module))]),
-      dict.new(),
-      types.all_targets(),
-    )
-    |> typeinfo.reading_for_module("app")
-  let views =
-    checker.callable_views(
-      module,
-      "app",
-      support.knowledge_base(),
-      signatures.from_glance_module("app", module),
-      reading,
-      types.all_targets(),
-    )
-  list.filter(views, fn(view) { view.1 != view.2 }) |> should.equal([])
-  list.filter(views, fn(view) { result.is_error(view.1) })
-  |> list.map(fn(view) { view.0 })
-  |> should.equal(["count"])
 }

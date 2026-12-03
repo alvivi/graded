@@ -15740,6 +15740,14 @@ pub fn plain() -> Nil {
 pub fn unannotated(f: fn() -> Nil) {
   fn() { f() }
 }
+
+pub fn named() {
+  ffi.print
+}
+
+pub fn pass(f: fn() -> Nil) -> fn() -> Nil {
+  f
+}
 ",
     ),
   ])
@@ -15789,16 +15797,71 @@ pub fn a_clause_on_a_function_returning_no_function_violates_test() {
   ])
 }
 
-pub fn a_clause_without_a_return_annotation_is_unproved_test() {
-  // Nothing here says the assertion is false — the gate never reached the
-  // question — so the line is unproved, and worded as graded's limit.
+pub fn a_clause_without_a_return_annotation_is_derived_test() {
+  // The returned function's positions come from the type girard inferred, so
+  // the clause is weighed: a true one holds and a false one is a violation.
+  // `named` hands back a named printer, which no closure body charges.
+  let spec = "assume ffi.print : [Stdout]\n"
   clause_check_findings(
     "clause_check_unannotated",
-    "check proj.unannotated(f: [f]) : [f] where returns : [f]\n",
+    spec
+      <> "check proj.unannotated(f: [f]) : [] where returns : [f]\n"
+      <> "check proj.named : [] where returns : [Stdout]\n",
   )
-  |> should.equal([
-    "build/clause_check_unannotated/proj.gleam: could not prove check unannotated — the function carries no return type annotation, so the operator it hands back cannot be derived from source",
+  |> should.equal([])
+  let assert [violation] =
+    clause_check_findings(
+      "clause_check_unannotated_false",
+      spec <> "check proj.named : [] where returns : []\n",
+    )
+  string.contains(violation, "named") |> should.be_true
+  string.contains(violation, "returns") |> should.be_true
+}
+
+pub fn a_returns_clause_is_weighed_over_the_symbolic_parameter_test() {
+  // The line's bound prices the cost walk only: the clause is weighed against
+  // the `[f]` the function hands back, so `[]` is a returns violation while the
+  // quiet cost holds under both lines.
+  let assert [violation] =
+    clause_check_findings(
+      "clause_check_symbolic",
+      "check proj.pass(f: []) : [] where returns : []\n"
+        <> "check proj.pass(f: [f]) : [] where returns : [f]\n",
+    )
+  violation
+  |> should.equal(
+    "build/clause_check_symbolic/proj.gleam: pass returns the operator [f] but its `where returns` clause declares []",
+  )
+}
+
+pub fn a_consumer_applies_an_unannotated_producers_result_test() {
+  // Before and after the spec is regenerated, the consumer applying what
+  // `make` returns is charged the printer it hands back.
+  let root = "build/clause_unannotated_consumer"
+  support.write_fixture(root, [
+    #("gleam.toml", "name = \"proj\"\n"),
+    #("proj.graded", "assume proj/ffi.print : [Stdout]\n"),
+    #("proj/ffi.gleam", support.foreign_fn("print", "() -> Nil")),
+    #(
+      "proj/producer.gleam",
+      "import proj/ffi\n\npub fn make() {\n  ffi.print\n}\n",
+    ),
+    #(
+      "proj/consumer.gleam",
+      "import proj/producer\n\npub fn run() -> Nil {\n  producer.make()()\n}\n",
+    ),
   ])
+  let read = fn() {
+    graded.run_effect(root, "proj/consumer.run")
+    |> result.map(fn(text) {
+      string.split(text, "\n")
+      |> list.find(fn(line) { string.starts_with(line, "effects") })
+    })
+  }
+  read() |> should.equal(Ok(Ok("effects proj/consumer.run : [Stdout]")))
+  let assert Ok(Nil) = graded.run_infer(root)
+  read() |> should.equal(Ok(Ok("effects proj/consumer.run : [Stdout]")))
+  support.cleanup(root)
 }
 
 pub fn a_verified_clause_does_not_answer_for_a_consumer_test() {

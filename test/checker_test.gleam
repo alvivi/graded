@@ -5696,18 +5696,6 @@ pub fn format_finding_uncalled_factory_test() {
   )
 }
 
-pub fn format_finding_missing_return_annotation_test() {
-  types.UnprovedCheck(
-    subject: "app.traced",
-    cause: types.UnderivableReturnedOperator(reason: types.NoReturnAnnotation),
-    site: option.None,
-  )
-  |> checker.format_finding("src/app.gleam", _)
-  |> should.equal(
-    "src/app.gleam: could not prove check app.traced — the function carries no return type annotation, so the operator it hands back cannot be derived from source",
-  )
-}
-
 pub fn format_finding_unresolved_return_tail_test() {
   types.UnprovedCheck(
     subject: "app.traced",
@@ -5716,7 +5704,7 @@ pub fn format_finding_unresolved_return_tail_test() {
   )
   |> checker.format_finding("src/app.gleam", _)
   |> should.equal(
-    "src/app.gleam: could not prove check app.traced — the value it returns does not resolve to a function graded can follow",
+    "src/app.gleam: could not prove check app.traced — the value it returns does not resolve to a function graded can follow, or its return type is neither written nor inferred",
   )
 }
 
@@ -8403,4 +8391,64 @@ fn with_dependencies(
   registry: signatures.SignatureRegistry,
 ) -> signatures.SignatureRegistry {
   signatures.merge(support.dependency_registry(), registry)
+}
+
+// A newly loaded package's factory reads `other.make(..)` as a construction,
+// which hands back no function, while the reading without it is a call through
+// `make`'s returned operator. The active clause is unresolved and the
+// baseline's resolves, so the baseline's is the one published.
+pub fn a_clause_only_the_baseline_resolves_is_adopted_test() {
+  let assert Ok(module) =
+    glance.module(
+      "import other\n\npub fn get() -> fn() -> Nil {\n  other.make(other.say)\n}\n",
+    )
+  let factory =
+    types.FactorySignature(
+      fields: dict.from_list([#("run", 0)]),
+      param_labels: dict.new(),
+      constructor: types.BuiltConstructor("other", "Runner"),
+      coverage: types.WholeValue,
+      on: dict.new(),
+    )
+  let returned = fn(baseline) {
+    let knowledge_base =
+      support.knowledge_base()
+      |> effects.with_fresh_returned_operators(
+        dict.from_list([
+          #(
+            QualifiedName("other", "make"),
+            types.TLabels(set.from_list(["Stdout"])),
+          ),
+        ]),
+        types.DependencySpec("other"),
+      )
+    let knowledge_base = case baseline {
+      True ->
+        effects.with_structural_baseline(
+          knowledge_base,
+          types.no_constructors(),
+          dict.new(),
+          dict.new(),
+          set.from_list(["other"]),
+        )
+      False -> knowledge_base
+    }
+    let knowledge_base =
+      effects.with_factories(
+        knowledge_base,
+        dict.from_list([#(#("other", "make"), factory)]),
+      )
+    checker.infer_with_returns(
+      module,
+      "app",
+      knowledge_base,
+      [],
+      signatures.empty(),
+      typeinfo.no_reading(),
+      types.all_targets(),
+    ).1
+    |> dict.get("get")
+  }
+  returned(False) |> should.equal(Error(Nil))
+  returned(True) |> should.equal(Ok(types.TLabels(set.from_list(["Stdout"]))))
 }
