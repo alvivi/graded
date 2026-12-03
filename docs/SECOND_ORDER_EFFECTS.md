@@ -183,15 +183,15 @@ function type.
 **Operator arguments are lifted from:**
 
 - **Named function references** — cross-module via the knowledge base; same-module
-  via on-demand transitive analysis (siblings aren't in the KB during their own
+  via the function's summary (siblings aren't in the KB during their own
   module's inference pass).
 - **Inline closures** and **let-bound closures** (`let h = fn(cb) { … }`).
 - **`case`/`if` branches over function-like options** — each branch is lifted, and
   the operators are **joined** by descending their `TAbs` spines in lockstep:
   `(f ⊔ g)(cb) = f(cb) ⊔ g(cb)`.
 - **Functions returned from a call** (`let h = pick_handler()`). The producer's
-  returned operator is computed where the producer is defined — so its private
-  callees are in scope — and **serialized into the spec** as the statement's
+  returned operator is read from its summary where the producer is defined — so
+  its private callees are in scope — and **serialized into the spec** as the statement's
   `where returns` clause (`effects mod.fn : [] where returns : fn(cb) -> [cb]`).
   Loaded from project and dependency specs, it resolves across module *and
   package* boundaries during `check`, not only `infer`.
