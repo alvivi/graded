@@ -1103,10 +1103,17 @@ pub type Form {
 }
 
 // A summary's parameter: the variable its cost and result name it by, the
-// spelling an operator binds it by, and the callback positions of its own
-// type, which an argument bound to it is read at.
+// spelling an operator binds it by, the position of its argument at a call,
+// the callback positions of its own type, which that argument is read at, and
+// what it reads in an operator that does not bind it.
 pub type Parameter {
-  Parameter(var: String, name: String, positions: List(Int))
+  Parameter(
+    var: String,
+    name: String,
+    position: Int,
+    positions: List(Int),
+    unbound: EffectTerm,
+  )
 }
 
 pub type Summary {
@@ -1349,9 +1356,9 @@ pub fn bind(
   host: Host(state),
   state: state,
 ) -> #(Bindings, state) {
-  list.index_fold(params, #(empty_bindings(), state), fn(acc, param, index) {
+  list.fold(params, #(empty_bindings(), state), fn(acc, param) {
     let #(bindings, state) = acc
-    let #(form, term, state) = case list.drop(args, index) {
+    let #(form, term, state) = case list.drop(args, param.position) {
       [arg, ..] -> {
         let #(term, state) = print(arg, param.positions, host, state)
         #(arg, term, state)
@@ -1459,20 +1466,17 @@ pub fn print(
 }
 
 // A summary's cost abstracted over its parameters at `positions`, the first
-// outermost. A parameter elsewhere keeps its spelling, free.
+// outermost. A parameter elsewhere reads what it reads unbound.
 pub fn abstraction(summary: Summary, positions: List(Int)) -> EffectTerm {
   let chosen =
     list.filter_map(positions, fn(position) {
-      case list.drop(summary.params, position) {
-        [param, ..] -> Ok(param)
-        [] -> Error(Nil)
-      }
+      list.find(summary.params, fn(param) { param.position == position })
     })
   let spelled =
     list.fold(summary.params, dict.new(), fn(acc, param) {
       case list.contains(chosen, param) {
         True -> acc
-        False -> dict.insert(acc, param.var, TVar(param.name))
+        False -> dict.insert(acc, param.var, param.unbound)
       }
     })
   let body = effect_term.subst(summary.cost, spelled)

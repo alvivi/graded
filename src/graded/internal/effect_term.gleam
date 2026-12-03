@@ -650,7 +650,8 @@ fn union_ground_set(members: List(EffectTerm)) -> EffectSet {
 // become syntactically equal. The normalization on either side of the renaming
 // is what makes it total: the first reduces both terms, the second re-sorts
 // unions whose member order was keyed on the original binder names.
-fn alpha_canonical(term: EffectTerm) -> EffectTerm {
+@internal
+pub fn alpha_canonical(term: EffectTerm) -> EffectTerm {
   normalize(canonicalize_binders(normalize(term), dict.new(), 0))
 }
 
