@@ -342,7 +342,13 @@ pub fn reason(reason: option.Option(types.UnknownReason)) -> String {
     Some(types.UnresolvedFieldValue) -> "unresolved-field-value"
     Some(types.UntraceableProducer) -> "untraceable-producer"
     Some(types.UntraceableArgument) -> "untraceable-argument"
-    Some(types.WidenedSummary) -> "widened-summary"
+    Some(types.WidenedSummary(why:)) ->
+      "widened-summary:"
+      <> case why {
+        types.RoundsExhausted -> "rounds"
+        types.TermsExhausted -> "terms"
+        types.WorkExhausted -> "work"
+      }
   }
 }
 

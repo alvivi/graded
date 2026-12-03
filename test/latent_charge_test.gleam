@@ -284,6 +284,12 @@ pub fn decoder_named_tail(s: String) -> Result(Int, Nil) {
   ffi.decode(s, ffi.field(\"a\", ffi.int(), next_fn))
 }
 
+fn next_quiet(a: Int) -> Decoder(Int) { ffi.success(a) }
+pub fn decoder_quiet_tail(s: String) -> Result(Int, Nil) { ffi.decode(s, ffi.field(\"a\", ffi.int(), next_quiet)) }
+fn outer_quiet() -> fn() -> Nil { quiet }
+pub fn named_quiet() -> Nil { ffi.run_twice(outer_quiet) }
+pub fn no_signature_quiet() -> Nil { nosource.run([quiet]) }
+
 fn step(acc: fn() -> Nil, _: Int) -> fn() -> Nil {
   acc()
   fn() { loud() }
@@ -418,10 +424,11 @@ pub fn each_shape_reads_its_answer_test() {
       "effects app.parsed_decoder_parameter : [Unknown]",
     ),
     #("decoder_inline_tail", "effects app.decoder_inline_tail : [Stdout]"),
-    #(
-      "decoder_named_tail",
-      "effects app.decoder_named_tail : [Stdout, Unknown]",
-    ),
+    // `next_fn`'s summary: what it returns holds no function. Its quiet twins.
+    #("decoder_named_tail", "effects app.decoder_named_tail : [Stdout]"),
+    #("decoder_quiet_tail", "effects app.decoder_quiet_tail : []"),
+    #("named_quiet", "effects app.named_quiet : []"),
+    #("no_signature_quiet", "effects app.no_signature_quiet : []"),
     #("fold_accumulator", "effects app.fold_accumulator : [Unknown]"),
     #(
       "parameter_receiver_field",
@@ -445,12 +452,14 @@ pub fn every_argument_of_a_construction_is_charged_test() {
   |> should.equal("effects app.mixed_constructor : [Stdout]")
 }
 
-pub fn a_function_returning_a_function_escapes_unknown_test() {
+pub fn a_function_returning_a_function_escapes_what_its_results_cost_test() {
   let lines = active_lines()
+  // The runner may call what `get_outer()` returns and then what that
+  // returns: `outer`, then `loud`, which the summaries trace.
   answer(lines, "returned_returning")
-  |> should.equal("effects app.returned_returning : [Unknown]")
+  |> should.equal("effects app.returned_returning : [Stdout, Unknown]")
   answer(lines, "named_returning")
-  |> should.equal("effects app.named_returning : [Unknown]")
+  |> should.equal("effects app.named_returning : [Stdout]")
 }
 
 pub fn every_argument_spelling_is_charged_alike_test() {
@@ -465,11 +474,11 @@ pub fn every_argument_spelling_is_charged_alike_test() {
 }
 
 pub fn a_callee_with_no_signature_runs_every_argument_test() {
-  // The function names a module with no source, so it is not typed either:
-  // `loud`'s result reads unknown beside its cost.
+  // The function names a module with no source, so it is not typed either;
+  // `loud`'s own summary still says it returns nothing callable.
   active_lines()
   |> answer("no_signature")
-  |> should.equal("effects app.no_signature : [Stdout, Unknown]")
+  |> should.equal("effects app.no_signature : [Stdout]")
 }
 
 // A reviewed catalog line and the written lines shadowing it
@@ -919,6 +928,9 @@ pub fn capture_b() -> Nil {
   ffi.run_any(apply(capture_a, _))
 }
 
+pub fn quiet_capture_a() -> Nil { ffi.run_any(apply(quiet_capture_b, _)) }
+pub fn quiet_capture_b() -> Nil { ffi.run_any(apply(quiet_capture_a, _)) }
+
 pub fn produced_a() -> Nil {
   ffi.run_any(producer(produced_b))
 }
@@ -941,7 +953,7 @@ pub fn recursion_through_function_values_in_data_ends_test() {
   support.cleanup(directory)
   [
     "list", "tuple", "record", "choice", "traced", "closure", "capture",
-    "produced",
+    "quiet_capture", "produced",
   ]
   |> list.flat_map(fn(shape) { [shape <> "_a", shape <> "_b"] })
   |> list.map(fn(function) {
@@ -950,7 +962,7 @@ pub fn recursion_through_function_values_in_data_ends_test() {
     #(function, string.drop_start(line, string.length(prefix)))
   })
   // A reference the analysis meets again while reading it reads `[Unknown]`,
-  // never nothing.
+  // never nothing, unless its summary settles: the captures do.
   |> should.equal([
     #("list_a", "[Stdout]"),
     #("list_b", "[Stdout]"),
@@ -964,8 +976,10 @@ pub fn recursion_through_function_values_in_data_ends_test() {
     #("traced_b", "[Stdout, Unknown]"),
     #("closure_a", "[Unknown]"),
     #("closure_b", "[Stdout, Unknown]"),
-    #("capture_a", "[Stdout, Unknown]"),
-    #("capture_b", "[Stdout, Unknown]"),
+    #("capture_a", "[Stdout]"),
+    #("capture_b", "[Stdout]"),
+    #("quiet_capture_a", "[]"),
+    #("quiet_capture_b", "[]"),
     #("produced_a", "[Stdout]"),
     #("produced_b", "[Stdout]"),
   ])
@@ -1758,6 +1772,16 @@ pub fn a_one_target_query_reads_an_uncovered_variant_as_unknown_test() {
 // returns` clause over a dependency's and over the package's own; and an
 // undeclared external of the package's own whose body calls one callback.
 fn fallback_answers(targets: String) -> List(String) {
+  use directory <- fallback_project(targets)
+  let assert Ok(lines) = graded.inferred_lines(directory)
+  list.filter(lines, fn(line) {
+    string.starts_with(line, "effects probe.")
+    || string.starts_with(line, "effects probe/own.crossed")
+  })
+  |> list.sort(string.compare)
+}
+
+fn fallback_project(targets: String, read: fn(String) -> a) -> a {
   let directory =
     support.write_fixture("/tmp/graded_fallback_join", [
       #(
@@ -1858,13 +1882,42 @@ pub fn via_own_returns() -> Nil {
 ",
       ),
     ])
-  let assert Ok(lines) = graded.inferred_lines(directory)
+  let answer = read(directory)
   support.cleanup(directory)
-  list.filter(lines, fn(line) {
-    string.starts_with(line, "effects probe.")
-    || string.starts_with(line, "effects probe/own.crossed")
-  })
-  |> list.sort(string.compare)
+  answer
+}
+
+// Both channels keep their contributors: the declaration's quiet clause where
+// its external answers, the running fallback's printing result where it does
+// not, and a dependency's fallback, whose result is not walked, as unknown.
+pub fn each_channel_of_a_fallback_names_its_contributor_test() {
+  let rows = fn(targets, function) {
+    use directory <- fallback_project(targets)
+    let assert Ok(output) = graded.run_why(directory, "probe." <> function)
+    string.split(output, "\n") |> list.map(string.trim) |> list.take(3)
+  }
+  [
+    rows("[\"erlang\"]", "via_own_returns"),
+    rows(both_targets, "via_own_returns"),
+    rows(both_targets, "via_dep_returns"),
+  ]
+  |> should.equal([
+    [
+      "probe.via_own_returns is pure — no effects ([])",
+      "calls probe/own.make with effects [] (from your spec's `assume` line)",
+      "calls a function returned by `probe/own.make` with effects [] (from your spec's `assume` line)",
+    ],
+    [
+      "probe.via_own_returns has effects [Stdout]",
+      "calls probe/own.make with effects [] (from your spec's `assume` line, unioned with its Gleam fallback body)",
+      "calls a function returned by `probe/own.make` with effects [Stdout] (from your spec's `assume` line)",
+    ],
+    [
+      "probe.via_dep_returns has effects that could not be determined: [Unknown]",
+      "calls dep.make with effects [] (from dep's shipped spec, unioned with its Gleam fallback body)",
+      "calls a function returned by `dep.make` with unresolved effects [Unknown] (from dep's shipped spec)",
+    ],
+  ])
 }
 
 pub fn a_declaration_answers_only_on_the_targets_its_external_covers_test() {

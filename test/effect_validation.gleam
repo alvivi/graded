@@ -52,6 +52,7 @@
 // `--shard I/N` runs the blocks whose position K in `main`'s list, counted from
 // 0, has K % N == I - 1, the stale control among them.
 
+import answer_census
 import argv
 import filepath
 import gleam/dict.{type Dict}
@@ -65,6 +66,8 @@ import gleam/set.{type Set}
 import gleam/string
 import graded
 import graded/internal/answer
+import graded/internal/flow
+import graded/internal/latent
 import shellout
 import simplifile
 
@@ -73,6 +76,15 @@ pub fn main() -> Nil {
   let graded = absolute(options.graded)
   let root = absolute("build/effect_validation")
   let _ = simplifile.delete(root)
+  case graded == absolute(".") {
+    True -> Nil
+    False ->
+      io.println(
+        "effect_validation: "
+        <> graded
+        <> " infers each app's costs and clauses; the widening reasons and the agreement of check, effect and why are read through this checkout, so this run compares costs and clauses only",
+      )
+  }
   let blocks = [
     Cases("Erlang", fn() {
       validate(graded, root <> "/erlang", "erlang", erlang_cases(options))
@@ -123,6 +135,9 @@ pub fn main() -> Nil {
     Cases("dependency location", fn() { location_cases(root <> "/location") }),
     Cases("result clauses", fn() {
       result_clause_cases(graded, root <> "/results")
+    }),
+    Cases("function values", fn() {
+      function_value_cases(graded, root <> "/values")
     }),
     Control(fn() { stale_control(graded, root <> "/stale") }),
     Control(fn() { oracle_controls(root <> "/oracle") }),
@@ -255,7 +270,7 @@ fn oracle_controls(root: String) -> Result(String, String) {
       "control",
       stub,
       readings,
-      list.map(cases, fn(case_) { #(case_, []) }),
+      list.map(cases, fn(case_) { #(case_, Exact([], option.None)) }),
       app_toml(""),
       True,
       seen(["case_1"], []),
@@ -1194,6 +1209,10 @@ pub fn run_ok(result: Result(fn() -> Nil, Nil)) -> Nil
 @external(javascript, \"../app_ffi.mjs\", \"run_any\")
 pub fn run_any(value: a) -> Nil
 
+@external(erlang, \"app_ffi\", \"run_deep\")
+@external(javascript, \"../app_ffi.mjs\", \"run_deep\")
+pub fn run_deep(value: a) -> Nil
+
 @external(erlang, \"app_ffi\", \"run_values\")
 @external(javascript, \"../app_ffi.mjs\", \"run_values\")
 pub fn run_values(map: a) -> Nil
@@ -1251,7 +1270,7 @@ pub fn run_crossed(f: fn() -> Nil, g: fn() -> Nil) -> Nil {
 const ffi_erl =
   "-module(app_ffi).
 -export([mark/1, run_all/1, run_first/1, run_box/1, run_boxes/1, project/2,
-         run_ok/1, run_any/1, run_values/1, printers/1, handle/1,
+         run_ok/1, run_any/1, run_deep/1, run_values/1, printers/1, handle/1,
          run_handle/1, dynamic_of/1, run_dynamic/1, ignore/1, run_fields/1,
          zero_of/1, hit/1]).
 mark(Text) -> io:format(\"~s~n\", [Text]), nil.
@@ -1265,6 +1284,10 @@ run_ok(_) -> nil.
 run_any(F) when is_function(F, 0) -> F(), nil;
 run_any(F) when is_function(F, 1) -> F(0), nil;
 run_any(_) -> nil.
+run_deep(F) when is_function(F, 0) -> F(), nil;
+run_deep(T) when is_tuple(T) ->
+    lists:foreach(fun run_deep/1, tuple_to_list(T)), nil;
+run_deep(_) -> nil.
 run_values(M) -> lists:foreach(fun(F) -> F() end, maps:values(M)), nil.
 printers(F) -> [F].
 handle(F) -> {handle, F}.
@@ -1294,6 +1317,7 @@ export function run_shared(f, g) { f(); g(); }
 export function run_crossed(f, _g) { f(); }
 export function run_ok(result) { if (result.isOk()) result[0](); }
 export function run_any(value) { if (typeof value === \"function\") value(0); }
+export function run_deep(value) { if (typeof value === \"function\") value(); else if (Array.isArray(value)) value.forEach(run_deep); }
 export function run_values(map) { map.forEach((value) => value()); }
 export function printers(f) { return toList([f]); }
 export function handle(f) { return { run: f }; }
@@ -1738,6 +1762,342 @@ fn result_clause_cases(graded: String, directory: String) -> Outcome {
       )
     }
   }
+}
+
+// Function values read through summaries, each case `== <name>`, its body,
+// and after `--` its helpers, `%` standing for its number: exact on each
+// target alone and on both unless its name ends in `*`, where it is sound.
+const value_cases =
+  "
+== a closure applied
+let f = fn() { leaf_%() }
+  f()
+== a returned capture whose fixed argument prints, applied
+make_%()(1)
+--
+fn take_%(_side: Nil, _n: Int) -> Nil {
+  Nil
+}
+
+fn make_%() -> fn(Int) -> Nil {
+  take_%(leaf_%(), _)
+}
+== a callback handed a closure
+hand_%(fn(g) { g() })
+--
+fn hand_%(k: fn(fn() -> Nil) -> Nil) -> Nil {
+  k(fn() { leaf_%() })
+}
+== an alias of a declared runner
+let run = ffi.run_all
+  run([leaf_%])
+== a choice of a function and a closure
+let g = case flag_%() {
+    True -> call_%
+    False -> fn(_f: fn() -> Nil) { Nil }
+  }
+  g(leaf_%)
+--
+fn flag_%() -> Bool {
+  True
+}
+
+fn call_%(f: fn() -> Nil) -> Nil {
+  f()
+}
+== direct recursion
+loop_%(3, leaf_%)
+--
+fn loop_%(n: Int, f: fn() -> Nil) -> Nil {
+  case n {
+    0 -> f()
+    _ -> loop_%(n - 1, f)
+  }
+}
+== a record handed to itself *
+let r = Rec(rec_%)
+  r.run(r, 3)
+--
+pub type Rec {
+  Rec(run: fn(Rec, Int) -> Nil)
+}
+
+fn rec_%(r: Rec, n: Int) -> Nil {
+  case n {
+    0 -> leaf_%()
+    _ -> r.run(r, n - 1)
+  }
+}
+== a record handed to itself through a fresh closure *
+let r = Rec(rec_%)
+  r.run(r, 3)
+--
+fn rec_%(r: Rec, n: Int) -> Nil {
+  case n {
+    0 -> leaf_%()
+    _ -> {
+      let next = Rec(fn(s, m) { r.run(s, m) })
+      next.run(next, n - 1)
+    }
+  }
+}
+== a function stored in a record that rebuilds it
+repeat_%(3)
+--
+pub type Step% {
+  Step%(next: fn(Int) -> Nil)
+}
+
+fn repeat_%(n: Int) -> Nil {
+  case n {
+    0 -> leaf_%()
+    _ -> Step%(repeat_%).next(n - 1)
+  }
+}
+== a returned function that settles
+wrap_%(3)()
+--
+fn wrap_%(n: Int) -> fn() -> Nil {
+  case n {
+    0 -> leaf_%
+    _ -> wrap_%(n - 1)
+  }
+}
+== a result that nests what the step before returned *
+grow_%(3).next().next().next().next()
+--
+pub type Chain% {
+  Chain%(next: fn() -> Chain%)
+}
+
+fn stop_%() -> Chain% {
+  Chain%(stop_%)
+}
+
+fn grow_%(n: Int) -> Chain% {
+  case n {
+    0 ->
+      Chain%(fn() {
+        leaf_%()
+        stop_%()
+      })
+    _ -> {
+      let inner = grow_%(n - 1)
+      Chain%(fn() { inner })
+    }
+  }
+}
+"
+
+// Every case of `value_cases`; mutual recursion, and a returned function's,
+// in either order, and a quiet one; a chain of functions longer than the round
+// bound; a returned choice among as many functions as the join bound, and
+// one more, applied and handed to a runner, whose producer's clause names its
+// leaf alone; a function nested in as many tuples as a value is read through,
+// and in one more, which reads exactly `[Unknown]`; and a fan of call sites
+// within the work allowance, and one past it. The fan past the allowance is the
+// one summary that widens, read by its case and by `main`, and no other case
+// widens one. A case named with `*` is exact on no reading.
+fn function_value_cases(graded: String, root: String) -> Outcome {
+  let mutual = fn(order) {
+    let ping =
+      "fn ping_%(n: Int, f: fn() -> Nil) -> Nil {\n  pong_%(n, f)\n}\n\n"
+    let pong =
+      "fn pong_%(n: Int, f: fn() -> Nil) -> Nil {\n  case n {\n    0 -> f()\n    _ -> ping_%(n - 1, f)\n  }\n}\n\n"
+    "\n== mutual recursion\nping_%(3, leaf_%)\n--\n" <> order(ping, pong)
+  }
+  let returned = fn(name, base, order) {
+    let make = "fn make_%() -> fn(Int) -> Nil {\n  step_%\n}\n\n"
+    let step =
+      "fn step_%(n: Int) -> Nil {\n  case n {\n    0 -> "
+      <> base
+      <> "\n    _ -> make_%()(n - 1)\n  }\n}\n\n"
+    "\n== a returned function's recursion, "
+    <> name
+    <> "\nmake_%()(3)\n--\n"
+    <> order(make, step)
+  }
+  let chain =
+    list.map(numbers(flow.round_bound), fn(k) {
+      let next = int.to_string(k % flow.round_bound + 1)
+      let call = case k == flow.round_bound {
+        True ->
+          "case n {\n    0 -> leaf_%()\n    _ -> chain_%_"
+          <> next
+          <> "(n - 1)\n  }"
+        False -> "chain_%_" <> next <> "(n)"
+      }
+      "fn chain_%_"
+      <> int.to_string(k)
+      <> "(n: Int) -> Nil {\n  "
+      <> call
+      <> "\n}\n\n"
+    })
+  let fan = fn(width) {
+    let vias =
+      list.map(numbers(width), fn(k) {
+        let via = "via_%_" <> int.to_string(k)
+        #(
+          "    " <> int.to_string(k) <> " -> " <> via <> "\n",
+          "fn " <> via <> "() -> Nil {\n  leaf_%()\n}\n\n",
+        )
+      })
+    "\n== a returned choice of "
+    <> int.to_string(width)
+    <> " functions\npick_%(1)()\n  ffi.run_all([pick_%(1)])\n--\n"
+    <> "pub fn pick_%(n: Int) -> fn() -> Nil {\n  case n {\n"
+    <> string.concat(list.map(vias, pair.first))
+    <> "    _ -> via_%_1\n  }\n}\n\n"
+    <> string.concat(list.map(vias, pair.second))
+  }
+  let nest = fn(name, depth) {
+    "\n== "
+    <> name
+    <> "\nffi.run_deep("
+    <> string.repeat("#(", depth)
+    <> "leaf_%"
+    <> string.repeat(")", depth)
+    <> ")\n--\n"
+  }
+  let sites = fn(name, count) {
+    "\n== a fan "
+    <> name
+    <> "\nfan_%(1)\n--\nfn wide_%() -> Nil {\n  leaf_%()\n"
+    <> string.concat(
+      list.map(numbers(fan_contributors), fn(k) {
+        "  ffi.run_any(" <> int.to_string(k) <> ")\n"
+      }),
+    )
+    <> "}\n\nfn fan_%(n: Int) -> Nil {\n  case n {\n"
+    <> string.concat(
+      list.map(numbers(count), fn(k) {
+        "    " <> int.to_string(k) <> " -> wide_%()\n"
+      }),
+    )
+    <> "    _ -> Nil\n  }\n}\n\n"
+  }
+  let text =
+    value_cases
+    <> mutual(fn(a, b) { a <> b })
+    <> mutual(fn(a, b) { b <> a })
+    <> returned("producer first", "leaf_%()", fn(a, b) { a <> b })
+    <> returned("producer last", "leaf_%()", fn(a, b) { b <> a })
+    <> returned("quiet", "Nil", fn(a, b) { a <> b })
+    <> "\n== a chain past the round bound\nchain_%_1(1)\n--\n"
+    <> string.concat(chain)
+    <> fan(latent.join_bound)
+    <> fan(latent.join_bound + 1)
+    <> nest("a function as deep as a value is read", latent.depth_bound)
+    <> nest("a function one level deeper, [Unknown]", latent.depth_bound + 1)
+    <> sites(
+      "within the work allowance",
+      flow.work_bound / { 8 * fan_contributors },
+    )
+    <> sites(
+      "past the work allowance *",
+      flow.work_bound / fan_contributors + 1,
+    )
+  let cells =
+    string.split(text, "\n== ")
+    |> list.drop(1)
+    |> list.index_map(fn(section, index) {
+      let number = int.to_string(index + 1)
+      let assert Ok(#(name, rest)) = string.split_once(section, "\n")
+      let #(body, helpers) =
+        string.split_once(rest, "\n--\n") |> result.unwrap(#(rest, ""))
+      let fill = fn(text) { string.replace(text, "%", number) }
+      let every = ["erlang", "javascript", "both"]
+      #(
+        Case(name, fill(string.trim_end(body)), fill(helpers) <> "\n", ""),
+        case
+          string.ends_with(name, "*"),
+          string.ends_with(name, ", [Unknown]")
+        {
+          True, _ -> Exact([], option.None)
+          False, True -> Exact(every, option.Some(set.from_list(["Unknown"])))
+          False, False -> Exact(every, option.None)
+        },
+      )
+    })
+  let directory = root <> "/app"
+  write_project(directory, "erlang", list.map(cells, fn(cell) { cell.0 }))
+  let outcome =
+    exact_readings_outcome(
+      "function values",
+      graded,
+      directory,
+      cells,
+      app_toml(""),
+      False,
+    )
+  let spec = read(directory <> "/app.graded")
+  let clauses =
+    list.index_map(cells, fn(cell, index) {
+      let n = int.to_string(index + 1)
+      let clause = returns_clause(spec, "app.pick_" <> n)
+      case
+        clause == set.from_list(["L" <> n])
+        || !string.starts_with({ cell.0 }.name, "a returned choice")
+      {
+        True -> []
+        False -> ["both pick_" <> n <> ": its clause names " <> labels(clause)]
+      }
+    })
+  let widened =
+    list.index_map(cells, fn(cell, index) {
+      let n = int.to_string(index + 1)
+      case string.starts_with({ cell.0 }.name, "a fan past") {
+        True ->
+          list.map(["app.case_" <> n, "app.main"], fn(reader) {
+            #(reader, "app.fan_" <> n, "widened-summary:work")
+          })
+        False -> []
+      }
+    })
+    |> list.flatten
+    |> set.from_list
+  let widening = case widened_rows(directory) {
+    Ok(rows) if rows == widened -> []
+    Ok(rows) -> [
+      "widened summaries: expected "
+      <> string.inspect(set.to_list(widened))
+      <> ", read "
+      <> string.inspect(set.to_list(rows)),
+    ]
+    Error(message) -> ["widened summaries: " <> message]
+  }
+  Outcome(
+    ..outcome,
+    failures: list.flatten([outcome.failures, widening, ..clauses]),
+  )
+}
+
+// How many contributors each call site of a fan case reads.
+const fan_contributors = 500
+
+// Each public function beside every summary a contributor of its widened, and
+// the reason the census records for it, read through this checkout whatever
+// `--graded` selects.
+fn widened_rows(
+  directory: String,
+) -> Result(Set(#(String, String, String)), String) {
+  use root <- result.map(
+    graded.census_root(directory) |> result.map_error(string.inspect),
+  )
+  set.from_list({
+    use #(function, sources) <- list.flat_map(root.unknown_sources)
+    use source <- list.filter_map(sources)
+    let reason = answer_census.reason(source.reason)
+    case string.starts_with(reason, "widened-summary") {
+      True ->
+        Ok(#(
+          function,
+          source.call.module <> "." <> source.call.function,
+          reason,
+        ))
+      False -> Error(Nil)
+    }
+  })
 }
 
 // The labels the `where returns` clause of `function`'s inferred line names.
@@ -3516,6 +3876,31 @@ fn readings_outcome(
   toml: fn(String) -> String,
   split: Bool,
 ) -> Outcome {
+  exact_readings_outcome(
+    block,
+    graded,
+    directory,
+    list.map(cases, fn(pair) { #(pair.0, Exact(pair.1, option.None)) }),
+    toml,
+    split,
+  )
+}
+
+// The readings a case's answer is exact on, and what it is there: `answer`
+// where one is given, what the runs printed otherwise.
+type Exact {
+  Exact(on: List(String), answer: option.Option(Set(String)))
+}
+
+// `readings_outcome` with each case's answer exact as its `Exact` states.
+fn exact_readings_outcome(
+  block: String,
+  graded: String,
+  directory: String,
+  cases: List(#(Case, Exact)),
+  toml: fn(String) -> String,
+  split: Bool,
+) -> Outcome {
   case observation(directory, "erlang"), observation(directory, "javascript") {
     Error(output), _ | _, Error(output) ->
       Outcome([block <> " app did not run:\n" <> output], 0, list.length(cases))
@@ -3539,7 +3924,7 @@ fn read_readings(
   block: String,
   graded: String,
   directory: String,
-  cases: List(#(Case, List(String))),
+  cases: List(#(Case, Exact)),
   toml: fn(String) -> String,
   split: Bool,
   erlang_run: Observation,
@@ -3598,7 +3983,8 @@ fn read_readings(
           set.to_list(printed)
           |> list.filter(fn(label) { !set.contains(answer, label) })
         let unsound = missing != [] && !set.contains(answer, "Unknown")
-        let inexact = list.contains(exact, on) && answer != printed
+        let expected = option.unwrap(exact.answer, printed)
+        let inexact = list.contains(exact.on, on) && answer != expected
         case unsound || inexact {
           True ->
             Ok(complaint(
@@ -3607,7 +3993,11 @@ fn read_readings(
               <> ": printed "
               <> labels(printed)
               <> ", answered "
-              <> labels(answer),
+              <> labels(answer)
+              <> case exact.answer {
+                option.Some(_) -> ", exactly " <> labels(expected)
+                option.None -> ""
+              },
             ))
           False -> Error(Nil)
         }
