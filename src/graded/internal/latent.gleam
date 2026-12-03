@@ -19,6 +19,7 @@ import gleam/dict.{type Dict}
 import gleam/int
 import gleam/list
 import gleam/option.{type Option, None, Some}
+import gleam/result
 import gleam/set
 import graded/internal/effect_term
 import graded/internal/extract
@@ -26,7 +27,7 @@ import graded/internal/typedefs
 import graded/internal/types.{
   type ArgumentValue, type BoundKind, type CallArgument, type EffectTerm,
   type LatentContract, type ParamBound, type QualifiedName, CallbackKind,
-  NonCallbackKind, TAbs, TApp, TUnion, UnknownKind,
+  NonCallbackKind, TAbs, TApp, TUnion, TVar, UnknownKind,
 }
 
 // The parameters of the closures being read through, each by its name and
@@ -64,9 +65,11 @@ pub fn unknown() -> Latent {
 }
 
 // Two values together: `FunctionFree` is the unit.
-pub fn join(left: Latent, right: Latent) -> Latent {
+fn join_latent(left: Latent, right: Latent) -> Latent {
   case left, right {
     FunctionFree, other | other, FunctionFree -> other
+    Carries(types.TLabels(a)), Carries(types.TLabels(b)) ->
+      Carries(types.TLabels(set.union(a, b)))
     Carries(a), Carries(b) -> Carries(effect_term.normalize(TUnion([a, b])))
   }
 }
@@ -90,7 +93,7 @@ pub type Callback {
 // What a function value carries where something that may call it, and call
 // what it returns, receives it.
 pub fn escape(callback: Callback) -> Latent {
-  join(Carries(callback.cost), callback.result)
+  join_latent(Carries(callback.cost), callback.result)
 }
 
 // The resolver
@@ -439,7 +442,7 @@ fn read_all(
   list.fold(values, #(FunctionFree, reading), fn(acc, value) {
     let #(latent, reading) = acc
     let #(next, reading) = read(value, span, reading)
-    #(join(latent, next), reading)
+    #(join_latent(latent, next), reading)
   })
 }
 
@@ -451,7 +454,7 @@ fn read_components(
   list.fold(components, #(FunctionFree, reading), fn(acc, component) {
     let #(latent, reading) = acc
     let #(next, reading) = read(component.value, component.span, reading)
-    #(join(latent, next), reading)
+    #(join_latent(latent, next), reading)
   })
 }
 
@@ -543,7 +546,7 @@ fn callback_at(
           #(
             Callback(
               cost: effect_term.normalize(TUnion([joined.cost, callback.cost])),
-              result: join(joined.result, callback.result),
+              result: join_latent(joined.result, callback.result),
             ),
             reading,
           )
@@ -611,7 +614,7 @@ fn constructor_result(
         #(typedefs.NoArrows, reading) -> #(FunctionFree, reading)
         #(typedefs.HasArrows, reading) | #(typedefs.UnknownShape, reading) -> #(
           list.index_fold(arguments, FunctionFree, fn(acc, _, index) {
-            join(acc, position_latent(positions, index))
+            join_latent(acc, position_latent(positions, index))
           }),
           reading,
         )
@@ -1050,4 +1053,486 @@ pub fn insert_joined(
       Some(existing) -> effect_term.normalize(TUnion([existing, term]))
     }
   })
+}
+
+// The latent language
+//
+// A form says what a value holds, for the function values in it; a summary says
+// what calling a function costs and what its result holds, over its
+// parameters. Costs are effect terms: a parameter's variable stands for the
+// cost of calling it, and its operator applications for calling it with
+// callbacks. What the language cannot compute alone — named functions, the
+// parameters in scope — it reads through a `Host`, threading the host's state.
+
+// What a value holds.
+pub type Form {
+  // Proven to hold no function value on every target the package is read on.
+  Free
+  // No value reaches here: the result of a function that never returns.
+  Never
+  // The provisional bottom inside a fixpoint, never left in a converged answer.
+  Pending
+  // A closure or capture, by the offset it is written at, with its summary.
+  Closure(site: Int, summary: Summary)
+  // A named function on one target, read from its summary or its line.
+  Ref(name: QualifiedName, target: String)
+  // Callables of different forms, kept apart until they are applied.
+  Alt(members: List(Form))
+  // A tuple's elements, by position.
+  Tuple(elements: List(Form))
+  // A constructor's fields, by position in the target's layout.
+  Data(constructor: QualifiedName, fields: List(Form))
+  // A call's result answered by a line: what applying it costs, and what it
+  // carries, each where the line says, and the source that said it.
+  Views(
+    callable: Option(Form),
+    carried: Option(Form),
+    origin: Option(types.LookupOrigin),
+  )
+  // Every function value reachable in it, through positions and through the
+  // results of applying them, costs at most `effect`.
+  Bounded(effect: EffectTerm)
+  // Nothing is known: bounded by `[Unknown]`.
+  Unknown(reason: Option(types.UnknownReason))
+  // A parameter's value.
+  Var(name: String)
+  // A position of a symbolic value.
+  Proj(of: Form, position: Int)
+  // The result of applying a symbolic value.
+  Applied(of: Form, args: List(Form))
+}
+
+// A summary's parameter: the variable its cost and result name it by, the
+// spelling an operator binds it by, and the callback positions of its own
+// type, which an argument bound to it is read at.
+pub type Parameter {
+  Parameter(var: String, name: String, positions: List(Int))
+}
+
+pub type Summary {
+  Summary(params: List(Parameter), cost: EffectTerm, result: Form)
+}
+
+// What the language reads from outside.
+pub type Host(state) {
+  Host(
+    // Applying a named function on a target to argument values.
+    apply_ref: fn(QualifiedName, String, List(Form), state) ->
+      #(EffectTerm, Form, state),
+    // What activating everything a named function holds can cost.
+    deep_ref: fn(QualifiedName, String, state) -> #(EffectTerm, state),
+    // A named function as an operator over the callback positions given.
+    print_ref: fn(QualifiedName, String, List(Int), state) ->
+      #(EffectTerm, state),
+    // Calling a parameter with arguments: the cost, by its operator shape.
+    apply_var: fn(String, List(Form), state) -> #(EffectTerm, state),
+    // A parameter as an operator: the term its bound in scope names.
+    var_term: fn(String) -> EffectTerm,
+    // What activating a parameter's value can cost.
+    deep_var: fn(String) -> EffectTerm,
+  )
+}
+
+// How many members one position holds before a join widens it.
+pub const join_bound = 32
+
+// Two values together. A value nothing reaches, or a provisional bottom, adds
+// nothing; positions of one shape join pointwise, closures in lockstep over
+// their parameters; callables of different forms, and call results, are kept
+// apart in an `Alt`, applied member by member.
+pub fn join(left: Form, right: Form) -> Form {
+  case left, right {
+    Never, other | other, Never | Pending, other | other, Pending -> other
+    Unknown(_), _ -> left
+    _, Unknown(_) -> right
+    Free, other | other, Free -> other
+    Bounded(a), Bounded(b) -> Bounded(effect_term.normalize(TUnion([a, b])))
+    Closure(site:, summary: a), Closure(summary: b, ..) ->
+      case joined_summary(a, b) {
+        Ok(summary) -> Closure(site:, summary:)
+        Error(Nil) -> alternatives([left, right])
+      }
+    Tuple(a), Tuple(b) ->
+      case list.strict_zip(a, b) {
+        Ok(pairs) -> Tuple(list.map(pairs, fn(pair) { join(pair.0, pair.1) }))
+        Error(Nil) -> Unknown(None)
+      }
+    Data(constructor: c, fields: a), Data(constructor: d, fields: b) if c == d ->
+      case list.strict_zip(a, b) {
+        Ok(pairs) -> Data(c, list.map(pairs, fn(pair) { join(pair.0, pair.1) }))
+        Error(Nil) -> Unknown(None)
+      }
+    _, _ -> alternatives([left, right])
+  }
+}
+
+// The join of every value in `forms`.
+pub fn join_all(forms: List(Form)) -> Form {
+  list.fold(forms, Never, join)
+}
+
+// Members flattened and deduplicated; one member is itself, and more than the
+// join bound widen to `[Unknown]`, which covers every later use.
+fn alternatives(forms: List(Form)) -> Form {
+  let members =
+    list.flat_map(forms, fn(form) {
+      case form {
+        Alt(members) -> members
+        _ -> [form]
+      }
+    })
+    |> list.unique
+  case members {
+    [single] -> single
+    _ ->
+      case list.length(members) > join_bound {
+        True -> Unknown(None)
+        False -> Alt(members)
+      }
+  }
+}
+
+// Two closures' summaries joined in lockstep: the second's parameters renamed
+// to the first's, the costs unioned and the results joined.
+fn joined_summary(a: Summary, b: Summary) -> Result(Summary, Nil) {
+  use pairs <- result.map(list.strict_zip(a.params, b.params))
+  let renamed =
+    list.fold(pairs, empty_bindings(), fn(acc, pair) {
+      let #(mine, theirs) = pair
+      Bindings(
+        forms: dict.insert(acc.forms, theirs.var, Var(mine.var)),
+        terms: dict.insert(acc.terms, theirs.var, TVar(mine.var)),
+      )
+    })
+  Summary(
+    params: a.params,
+    cost: effect_term.normalize(
+      TUnion([a.cost, effect_term.subst(b.cost, renamed.terms)]),
+    ),
+    result: join(a.result, substitute(b.result, renamed)),
+  )
+}
+
+// What a position of a value holds.
+pub fn project(form: Form, position: Int) -> Form {
+  case form {
+    Tuple(elements) | Data(fields: elements, ..) ->
+      case list.drop(elements, position) {
+        [element, ..] -> element
+        [] -> Unknown(None)
+      }
+    Alt(members) -> join_all(list.map(members, project(_, position)))
+    Views(carried: Some(carried), ..) -> project(carried, position)
+    Views(carried: None, ..) -> Unknown(None)
+    Free | Never | Pending | Bounded(_) | Unknown(_) -> form
+    Var(_) | Proj(..) | Applied(..) -> Proj(form, position)
+    Closure(..) | Ref(..) -> Unknown(None)
+  }
+}
+
+// What parameters stand for at one application: each one's value, and the
+// term an argument contributes where a cost names it.
+pub type Bindings {
+  Bindings(forms: Dict(String, Form), terms: Dict(String, EffectTerm))
+}
+
+pub fn empty_bindings() -> Bindings {
+  Bindings(forms: dict.new(), terms: dict.new())
+}
+
+// A value with each bound parameter replaced. A closure's own parameters
+// shadow what they spell.
+pub fn substitute(form: Form, bindings: Bindings) -> Form {
+  case form {
+    Var(name) -> dict.get(bindings.forms, name) |> result.unwrap(form)
+    Proj(of:, position:) -> project(substitute(of, bindings), position)
+    Applied(of:, args:) ->
+      Applied(substitute(of, bindings), list.map(args, substitute(_, bindings)))
+    Closure(site:, summary:) -> {
+      let inner =
+        list.fold(summary.params, bindings, fn(acc, param) {
+          Bindings(
+            forms: dict.delete(acc.forms, param.var),
+            terms: dict.delete(acc.terms, param.var),
+          )
+        })
+      Closure(
+        site:,
+        summary: Summary(
+          params: summary.params,
+          cost: effect_term.normalize(effect_term.subst(
+            summary.cost,
+            inner.terms,
+          )),
+          result: substitute(summary.result, inner),
+        ),
+      )
+    }
+    Alt(members) -> join_all(list.map(members, substitute(_, bindings)))
+    Tuple(elements) -> Tuple(list.map(elements, substitute(_, bindings)))
+    Data(constructor:, fields:) ->
+      Data(constructor, list.map(fields, substitute(_, bindings)))
+    Views(callable:, carried:, origin:) ->
+      Views(
+        option.map(callable, substitute(_, bindings)),
+        option.map(carried, substitute(_, bindings)),
+        origin,
+      )
+    Bounded(effect) ->
+      Bounded(effect_term.normalize(effect_term.subst(effect, bindings.terms)))
+    Free | Never | Pending | Unknown(_) | Ref(..) -> form
+  }
+}
+
+// What applying a value to `args` costs, and what the application yields.
+pub fn apply(
+  form: Form,
+  args: List(Form),
+  host: Host(state),
+  state: state,
+) -> #(EffectTerm, Form, state) {
+  case form {
+    Closure(summary:, ..) -> {
+      let #(bindings, state) = bind(summary.params, args, host, state)
+      #(
+        applied_cost(summary, bindings),
+        substitute(summary.result, bindings),
+        state,
+      )
+    }
+    Ref(name:, target:) -> host.apply_ref(name, target, args, state)
+    Alt(members) ->
+      list.fold(members, #(effect_term.pure(), Never, state), fn(acc, member) {
+        let #(cost, result, state) = acc
+        let #(more, next, state) = apply(member, args, host, state)
+        #(
+          effect_term.normalize(TUnion([cost, more])),
+          join(result, next),
+          state,
+        )
+      })
+    Views(callable: Some(callable), ..) -> apply(callable, args, host, state)
+    Views(callable: None, carried: Some(carried), ..) ->
+      apply(carried, args, host, state)
+    Bounded(effect) -> {
+      let #(escaped, state) = deep_all(args, host, state)
+      #(effect_term.normalize(TUnion([effect, escaped])), form, state)
+    }
+    Views(callable: None, carried: None, ..)
+    | Unknown(_)
+    | Tuple(_)
+    | Data(..)
+    | Proj(..)
+    | Applied(..) -> {
+      let #(escaped, state) = deep_all(args, host, state)
+      #(
+        effect_term.normalize(TUnion([effect_term.unknown(), escaped])),
+        Unknown(None),
+        state,
+      )
+    }
+    Var(name) -> {
+      let #(cost, state) = host.apply_var(name, args, state)
+      #(cost, Applied(form, args), state)
+    }
+    Free | Never -> #(effect_term.pure(), Never, state)
+    Pending -> #(effect_term.pure(), Pending, state)
+  }
+}
+
+// What each parameter stands for at an application: the argument at its
+// position, read at the parameter's own callback positions where a cost names
+// it. A parameter with no argument stands for `[Unknown]`.
+pub fn bind(
+  params: List(Parameter),
+  args: List(Form),
+  host: Host(state),
+  state: state,
+) -> #(Bindings, state) {
+  list.index_fold(params, #(empty_bindings(), state), fn(acc, param, index) {
+    let #(bindings, state) = acc
+    let #(form, term, state) = case list.drop(args, index) {
+      [arg, ..] -> {
+        let #(term, state) = print(arg, param.positions, host, state)
+        #(arg, term, state)
+      }
+      [] -> #(Unknown(None), effect_term.unknown(), state)
+    }
+    #(
+      Bindings(
+        forms: dict.insert(bindings.forms, param.var, form),
+        terms: dict.insert(bindings.terms, param.var, term),
+      ),
+      state,
+    )
+  })
+}
+
+// A summary's cost with its parameters bound.
+pub fn applied_cost(summary: Summary, bindings: Bindings) -> EffectTerm {
+  effect_term.normalize(effect_term.subst(summary.cost, bindings.terms))
+}
+
+// What activating everything reachable in a value can cost: a callable's cost
+// with every parameter receiving `[Unknown]`, and what its result holds; every
+// position of data; every member of an `Alt`. A call result reads its carried
+// view, else one application of its callable view and whatever that returns.
+pub fn deep(
+  form: Form,
+  host: Host(state),
+  state: state,
+) -> #(EffectTerm, state) {
+  case form {
+    Free | Never | Pending -> #(effect_term.pure(), state)
+    Bounded(effect) -> #(effect, state)
+    Unknown(_) | Proj(..) | Applied(..) -> #(effect_term.unknown(), state)
+    Closure(summary:, ..) -> {
+      let unknown_args = list.map(summary.params, fn(_) { Unknown(None) })
+      let #(bindings, state) = bind(summary.params, unknown_args, host, state)
+      let #(next, state) =
+        deep(substitute(summary.result, bindings), host, state)
+      #(
+        effect_term.normalize(TUnion([applied_cost(summary, bindings), next])),
+        state,
+      )
+    }
+    Ref(name:, target:) -> host.deep_ref(name, target, state)
+    Alt(members) | Tuple(members) | Data(fields: members, ..) ->
+      deep_all(members, host, state)
+    Views(carried: Some(carried), ..) -> deep(carried, host, state)
+    Views(callable: Some(callable), carried: None, ..) ->
+      deep(callable, host, state)
+    Views(callable: None, carried: None, ..) -> #(effect_term.unknown(), state)
+    Var(name) -> #(host.deep_var(name), state)
+  }
+}
+
+fn deep_all(
+  forms: List(Form),
+  host: Host(state),
+  state: state,
+) -> #(EffectTerm, state) {
+  list.fold(forms, #(effect_term.pure(), state), fn(acc, form) {
+    let #(effect, state) = acc
+    let #(more, state) = deep(form, host, state)
+    #(effect_term.normalize(TUnion([effect, more])), state)
+  })
+}
+
+// A callable as the operator today's terms state it by: abstracted over the
+// parameters at `positions`, each bound by its spelling, so an application in
+// a cost beta-reduces against the matching argument. Members of an `Alt` are
+// joined in lockstep. What is no callable reads `[Unknown]`, and what holds
+// none `[]`.
+pub fn print(
+  form: Form,
+  positions: List(Int),
+  host: Host(state),
+  state: state,
+) -> #(EffectTerm, state) {
+  case form {
+    Closure(summary:, ..) -> #(abstraction(summary, positions), state)
+    Ref(name:, target:) -> host.print_ref(name, target, positions, state)
+    Alt(members) -> {
+      let #(operators, state) =
+        list.fold(members, #([], state), fn(acc, member) {
+          let #(operators, state) = acc
+          let #(operator, state) = print(member, positions, host, state)
+          #([operator, ..operators], state)
+        })
+      #(join_operators(list.reverse(operators)), state)
+    }
+    Views(callable: Some(callable), ..) ->
+      print(callable, positions, host, state)
+    Views(callable: None, carried: Some(carried), ..) ->
+      print(carried, positions, host, state)
+    Bounded(effect) -> #(effect, state)
+    Var(name) -> #(host.var_term(name), state)
+    Free | Never | Pending -> #(effect_term.pure(), state)
+    Views(callable: None, carried: None, ..)
+    | Unknown(_)
+    | Tuple(_)
+    | Data(..)
+    | Proj(..)
+    | Applied(..) -> #(effect_term.unknown(), state)
+  }
+}
+
+// A summary's cost abstracted over its parameters at `positions`, the first
+// outermost. A parameter elsewhere keeps its spelling, free.
+pub fn abstraction(summary: Summary, positions: List(Int)) -> EffectTerm {
+  let chosen =
+    list.filter_map(positions, fn(position) {
+      case list.drop(summary.params, position) {
+        [param, ..] -> Ok(param)
+        [] -> Error(Nil)
+      }
+    })
+  let spelled =
+    list.fold(summary.params, dict.new(), fn(acc, param) {
+      case list.contains(chosen, param) {
+        True -> acc
+        False -> dict.insert(acc, param.var, TVar(param.name))
+      }
+    })
+  let body = effect_term.subst(summary.cost, spelled)
+  let avoid =
+    set.difference(
+      effect_term.free_vars(body),
+      set.from_list(list.map(chosen, fn(param) { param.var })),
+    )
+  let #(_, binders) =
+    list.map_fold(chosen, avoid, fn(avoid, param) {
+      let binder = effect_term.fresh(param.name, avoid)
+      #(set.insert(avoid, binder), binder)
+    })
+  let renamed =
+    list.zip(chosen, binders)
+    |> list.map(fn(pair) { #({ pair.0 }.var, TVar(pair.1)) })
+    |> dict.from_list
+  list.fold_right(
+    binders,
+    effect_term.normalize(effect_term.subst(body, renamed)),
+    fn(acc, binder) { TAbs(binder, acc) },
+  )
+}
+
+// Several operators as one that covers all of them: their spines descended in
+// lockstep, each binder renamed to the first's, the leaves unioned. Operators of
+// different arities read `[Unknown]`.
+pub fn join_operators(terms: List(EffectTerm)) -> EffectTerm {
+  case terms {
+    [] -> effect_term.unknown()
+    [single] -> single
+    _ -> {
+      let abstractions =
+        list.filter_map(terms, fn(term) {
+          case term {
+            TAbs(param, body) -> Ok(#(param, body))
+            _ -> Error(Nil)
+          }
+        })
+      case abstractions, list.length(abstractions) == list.length(terms) {
+        [#(binder, _), ..], True ->
+          TAbs(
+            binder,
+            join_operators(list.map(abstractions, renamed_body(_, binder))),
+          )
+        [_, ..], False -> effect_term.unknown()
+        [], _ -> effect_term.normalize(TUnion(terms))
+      }
+    }
+  }
+}
+
+// An abstraction's body with its parameter renamed to `binder`.
+fn renamed_body(
+  abstraction: #(String, EffectTerm),
+  binder: String,
+) -> EffectTerm {
+  let #(param, body) = abstraction
+  case param == binder {
+    True -> body
+    False -> effect_term.subst(body, dict.from_list([#(param, TVar(binder))]))
+  }
 }
