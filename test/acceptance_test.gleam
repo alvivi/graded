@@ -286,7 +286,8 @@ fn catalogued_shapes_on(stdlib: String) -> Nil {
     #("decoder_with_inline_continuation", "[Stdout]"),
     #("decoder_returning_a_captured_decoder", "[Stdout]"),
     #("decoder_returning_an_untraced_decoder", "[Stdout, Unknown]"),
-    #("decoder_with_named_continuation", "[Stdout, Unknown]"),
+    // A named continuation's summary says what its result holds.
+    #("decoder_with_named_continuation", "[Stdout]"),
     #("application_of_pure_callbacks", "[]"),
     #("started_application", "[Dom, Process, Unknown]"),
     #("fold_step_calling_its_accumulator", "[Unknown]"),

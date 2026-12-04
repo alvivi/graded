@@ -3569,6 +3569,32 @@ fn why_in(
   function: String,
   name: String,
 ) -> Result(String, GradedError) {
+  use #(checks, explained) <- result.try(why_explained(
+    ctx,
+    module,
+    module_path,
+    function,
+    name,
+  ))
+  render_why(name, checks, explained)
+}
+
+// What `why` explains for one function before it is rendered: its `check`
+// lines in spec order, a function with none read under no bounds, and the
+// explanation on each target that builds it.
+fn why_explained(
+  ctx: ProjectContext,
+  module: glance.Module,
+  module_path: String,
+  function: String,
+  name: String,
+) -> Result(
+  #(
+    List(Option(EffectAnnotation)),
+    List(#(Option(String), checker.ExplainResult)),
+  ),
+  GradedError,
+) {
   // Straight from the spec's `check` lines rather than the per-module grouping
   // `run` builds, whose lists are prepend-reversed — the blocks are printed in
   // the order the spec declares them. A function with no line still gets one
@@ -3643,6 +3669,14 @@ fn why_in(
     when: explained == [],
     return: Error(FunctionNotFound(name)),
   )
+  Ok(#(checks, explained))
+}
+
+fn render_why(
+  name: String,
+  checks: List(Option(EffectAnnotation)),
+  explained: List(#(Option(String), checker.ExplainResult)),
+) -> Result(String, GradedError) {
   let classifications =
     list.flat_map(explained, fn(entry) { { entry.1 }.classifications })
     |> list.unique
@@ -5234,6 +5268,7 @@ fn annotate_with_runs(
       )
       |> typeinfo.with_target_types(target_types(
         primaries,
+        modules,
         primary_target,
         secondary_runs,
       ))
@@ -5242,16 +5277,32 @@ fn annotate_with_runs(
   }
 }
 
-// Each run's own reading of every module's expression types, where more than
-// one target was run. A run that returned no result for a module types
-// nothing in it.
+// Each run's own reading of every module's expression types, resolutions and
+// skips, where more than one target was run. A run that returned no result for
+// a module types nothing in it; a module only a secondary run returned a
+// result for is read on that run too.
 fn target_types(
   primaries: List(#(String, glance.Module, typeinfo.ModuleReading)),
+  modules: Dict(String, glance.Module),
   primary_target: girard.Target,
   secondary_runs: List(#(girard.Target, Dict(String, girard.ModuleResult))),
 ) -> Dict(String, List(typeinfo.TargetTypes)) {
   use <- bool.guard(when: secondary_runs == [], return: dict.new())
-  list.fold(primaries, dict.new(), fn(acc, entry) {
+  let read = list.map(primaries, fn(entry) { entry.0 }) |> set.from_list
+  let secondary_only =
+    list.flat_map(secondary_runs, fn(run) { dict.keys(run.1) })
+    |> list.unique
+    |> list.filter_map(fn(module_path) {
+      case set.contains(read, module_path) {
+        True -> Error(Nil)
+        False ->
+          dict.get(modules, module_path)
+          |> result.map(fn(module) {
+            #(module_path, module, typeinfo.no_reading())
+          })
+      }
+    })
+  list.fold(list.append(primaries, secondary_only), dict.new(), fn(acc, entry) {
     let #(module_path, module, primary) = entry
     let secondaries =
       list.map(secondary_runs, fn(run) {
@@ -5267,6 +5318,12 @@ fn target_types(
                   #(definition.span.start, definition.span.end)
                 }),
               ),
+              evidence: typeinfo.evidence_of(
+                module_result,
+                checker.error_bucket,
+                module,
+                target,
+              ),
             )
           Error(Nil) ->
             typeinfo.TargetTypes(
@@ -5274,6 +5331,7 @@ fn target_types(
               expressions: dict.new(),
               schemes: dict.new(),
               dropped: typeinfo.holes([]),
+              evidence: typeinfo.no_evidence(),
             )
         }
       })
@@ -5283,6 +5341,7 @@ fn target_types(
         expressions: primary.expressions,
         schemes: primary.schemes,
         dropped: typeinfo.holes(set.to_list(primary.evidence.dropped)),
+        evidence: primary.evidence,
       ),
       ..secondaries
     ])
@@ -6780,6 +6839,9 @@ pub type CensusRoot {
     // Every `check` line, beside whether every run passed it with no other
     // `check` line in the spec.
     verdicts: List(#(String, Bool)),
+    // Each target's own inferred lines, where the package was read on several
+    // one at a time.
+    runs: List(#(String, List(EffectAnnotation))),
   )
 }
 
@@ -6794,6 +6856,8 @@ pub fn census_root(directory: String) -> Result(CensusRoot, GradedError) {
     [] -> no_package_builds()
     runs -> package_builds(index, list.map(runs, fn(entry) { entry.0 }))
   }
+  let split =
+    list.map(runs, fn(entry) { #(entry.0, { entry.1 }.public_annotations) })
   let runs = case runs {
     [] -> [#(None, state)]
     runs -> list.map(runs, fn(entry) { #(Some(entry.0), entry.1) })
@@ -6837,7 +6901,115 @@ pub fn census_root(directory: String) -> Result(CensusRoot, GradedError) {
         }
         #(annotation.format_annotation(check), passed)
       }),
+    runs: split,
   )
+}
+
+// What `check` and `why` answer for one package, read through the contexts
+// those commands load — the spec's committed lines admitted — before anything
+// is rendered or joined.
+@internal
+pub type CensusCommands {
+  CensusCommands(
+    // Every `check` line by its place among the spec's lines, with its verdict
+    // read with no other `check` line on each target the package is read on.
+    checks: List(
+      #(Int, EffectAnnotation, List(#(Option(String), CensusVerdict))),
+    ),
+    // Every public function's `why`: its blocks' lines, and the explanation on
+    // each target that builds it.
+    explanations: List(
+      #(
+        String,
+        List(Option(EffectAnnotation)),
+        List(#(Option(String), checker.ExplainResult)),
+      ),
+    ),
+  )
+}
+
+@internal
+pub type CensusVerdict {
+  CensusPassed
+  CensusFailed
+  // The target builds no definition of the line's function.
+  CensusInapplicable
+}
+
+@internal
+pub fn census_commands(
+  directory: String,
+) -> Result(CensusCommands, GradedError) {
+  use ctx <- result.map(load_project_context(directory))
+  let contexts = case ctx.per_target {
+    [] -> [#(None, ctx)]
+    contexts -> list.map(contexts, fn(entry) { #(Some(entry.0), entry.1) })
+  }
+  let numbered =
+    list.index_map(ctx.sources.spec.lines, fn(line, place) { #(line, place) })
+  let checks =
+    numbered
+    |> list.filter_map(fn(entry) {
+      case entry.0 {
+        AnnotationLine(annotation:, ..) if annotation.kind == types.Check ->
+          Ok(#(entry.1, annotation))
+        _ -> Error(Nil)
+      }
+    })
+    |> list.map(fn(entry) {
+      let #(place, check) = entry
+      let alone =
+        list.filter_map(numbered, fn(pair) {
+          case pair.0 {
+            AnnotationLine(annotation:, ..)
+              if annotation.kind == types.Check && pair.1 != place
+            -> Error(Nil)
+            line -> Ok(line)
+          }
+        })
+      let verdicts =
+        list.map(contexts, fn(entry) {
+          let #(target, run) = entry
+          let applies = case target {
+            Some(target) -> reads_on(ctx.builds, check.function, target)
+            None -> True
+          }
+          use <- bool.guard(when: !applies, return: #(
+            target,
+            CensusInapplicable,
+          ))
+          let run =
+            ProjectContext(
+              ..run,
+              sources: ProjectSources(..run.sources, spec: GradedFile(alone)),
+            )
+          let passed =
+            context_check_results(run, target)
+            |> list.all(fn(result) {
+              result.violations == [] && result.findings == []
+            })
+          #(target, case passed {
+            True -> CensusPassed
+            False -> CensusFailed
+          })
+        })
+      #(place, check, verdicts)
+    })
+  let explanations =
+    dict.to_list(ctx.sources.index)
+    |> list.sort(fn(left, right) { string.compare(left.0, right.0) })
+    |> list.flat_map(fn(entry) {
+      let #(module_path, #(_gleam_path, module)) = entry
+      public_function_names(module)
+      |> set.to_list
+      |> list.sort(string.compare)
+      |> list.filter_map(fn(function) {
+        let name = module_path <> "." <> function
+        why_explained(ctx, module, module_path, function, name)
+        |> result.map(fn(why) { #(name, why.0, why.1) })
+      })
+    })
+  CensusCommands(checks:, explanations:)
 }
 
 // Every `check` line's verdict against one run's knowledge base, the spec's

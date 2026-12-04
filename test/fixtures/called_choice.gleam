@@ -504,8 +504,8 @@ pub fn choose_op_let(flag: Bool, act: fn(fn() -> Nil) -> Nil) -> Nil {
 }
 
 // The call written in the branch, the reading `choose_op` agrees with. A
-// function of this module handed to an operator parameter reads `[Unknown]`
-// as that parameter's argument, in either spelling.
+// function of this module handed to an operator parameter reads what calling
+// it costs as that parameter's argument, in either spelling.
 @target(erlang)
 pub fn choose_op_twin(flag: Bool, act: fn(fn() -> Nil) -> Nil) -> Nil {
   case flag {

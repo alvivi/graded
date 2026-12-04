@@ -52,6 +52,7 @@
 // `--shard I/N` runs the blocks whose position K in `main`'s list, counted from
 // 0, has K % N == I - 1, the stale control among them.
 
+import answer_census
 import argv
 import filepath
 import gleam/dict.{type Dict}
@@ -65,6 +66,8 @@ import gleam/set.{type Set}
 import gleam/string
 import graded
 import graded/internal/answer
+import graded/internal/flow
+import graded/internal/latent
 import shellout
 import simplifile
 
@@ -73,6 +76,15 @@ pub fn main() -> Nil {
   let graded = absolute(options.graded)
   let root = absolute("build/effect_validation")
   let _ = simplifile.delete(root)
+  case graded == absolute(".") {
+    True -> Nil
+    False ->
+      io.println(
+        "effect_validation: "
+        <> graded
+        <> " infers each app's costs and clauses; the widening reasons and the agreement of check, effect and why are read through this checkout, so this run compares costs and clauses only",
+      )
+  }
   let blocks = [
     Cases("Erlang", fn() {
       validate(graded, root <> "/erlang", "erlang", erlang_cases(options))
@@ -124,7 +136,11 @@ pub fn main() -> Nil {
     Cases("result clauses", fn() {
       result_clause_cases(graded, root <> "/results")
     }),
+    Cases("function values", fn() {
+      function_value_cases(graded, root <> "/values")
+    }),
     Control(fn() { stale_control(graded, root <> "/stale") }),
+    Control(fn() { oracle_controls(root <> "/oracle") }),
   ]
   let ran =
     list.index_map(blocks, fn(block, k) {
@@ -157,6 +173,156 @@ pub fn main() -> Nil {
   case failures, list.all(controls, result.is_ok) {
     [], True -> Nil
     _, _ -> halt(1)
+  }
+}
+
+// The oracle's own controls, each read through `compare` as a case is, over a
+// quiet case and a stand-in checkout whose `infer` and `check` exit zero and
+// write nothing: a missing inferred row of the quiet case or of `main`, a
+// missing quiet interval, an infer failure, an interval another case closes,
+// one the output leaves open after the case ran and one begun twice each make
+// it fail, on one run and on two; a complete reading does not; a
+// reading of both targets, a forced split included, lacking `main`'s row
+// fails on every reading, and one with it does not; and a short and a wrapped
+// `where returns` clause each parse apart from the cost.
+fn oracle_controls(root: String) -> Result(String, String) {
+  let stub = root <> "/stub"
+  let directory = root <> "/app"
+  write(stub <> "/gleam.toml", "name = \"graded\"\nversion = \"1.0.0\"\n")
+  write(stub <> "/src/graded.gleam", "pub fn main() -> Nil {\n  Nil\n}\n")
+  let cases = [Case("quiet case", "Nil", "", "")]
+  let rows = "effects app.main : []\neffects app.case_1 : []\n"
+  let seen = fn(completed, closed) {
+    Observation(
+      dict.new(),
+      set.from_list(completed),
+      list.map(closed, fn(interval) {
+        interval <> " was closed by another case"
+      }),
+    )
+  }
+  let read_as = fn(graded, spec, runs) {
+    write(directory <> "/app.graded", spec)
+    compare(graded, directory, "control", cases, runs).failures
+  }
+  let ran = [#("erlang", seen(["case_1"], []))]
+  let both = [
+    #("erlang", seen(["case_1"], [])),
+    #("javascript", seen(["case_1"], [])),
+  ]
+  let failing = [
+    #("a missing quiet row", read_as(stub, "effects app.main : []\n", ran)),
+    #(
+      "a missing quiet row on two runs",
+      read_as(stub, "effects app.main : []\n", both),
+    ),
+    #("a missing row of main", read_as(stub, "effects app.case_1 : []\n", ran)),
+    #(
+      "a missing quiet interval",
+      read_as(stub, rows, [#("erlang", seen([], []))]),
+    ),
+    #(
+      "a quiet interval missing on one of two runs",
+      read_as(stub, rows, [
+        #("erlang", seen(["case_1"], [])),
+        #("javascript", seen([], [])),
+      ]),
+    ),
+    #("an infer failure", read_as(stub <> "/missing", rows, ran)),
+    #(
+      "a mismatched interval",
+      read_as(stub, rows, [#("erlang", seen(["case_1"], ["case_2"]))]),
+    ),
+    #(
+      "an interval left open at the end of the output",
+      read_as(stub, rows, [#("erlang", observed("BEGIN 1\nEND 1\nBEGIN 1\n"))]),
+    ),
+    #(
+      "an interval begun twice",
+      read_as(stub, rows, [
+        #("erlang", observed("BEGIN 1\nEND 1\nBEGIN 1\nEND 1\n")),
+      ]),
+    ),
+  ]
+  let intervals = [
+    observed("BEGIN 1\nHIT 1\n").malformed
+      == ["case_1 was left open at the end of the output"],
+    observed("BEGIN 1\nEND 1\nBEGIN 1\nHIT 1\nEND 1\n").malformed
+      == ["case_1 began more than once"],
+    observed("BEGIN 1\nBEGIN 2\nEND 2\n").malformed
+      == ["case_1 was left open when case_2 began"],
+    observed("HIT 1\nBEGIN 1\nHIT 2\nEND 1\nBEGIN 2\nEND 2\n")
+      == Observation(
+      dict.from_list([
+        #("main", set.from_list(["L1", "L2"])),
+        #("case_1", set.from_list(["L2"])),
+      ]),
+      set.from_list(["case_1", "case_2"]),
+      [],
+    ),
+  ]
+  let complete =
+    list.append(read_as(stub, rows, ran), read_as(stub, rows, both))
+  let readings = root <> "/readings"
+  let rowless = fn(spec) {
+    write(readings <> "/app.graded", spec)
+    read_readings(
+      "control",
+      stub,
+      readings,
+      list.map(cases, fn(case_) { #(case_, Exact([], option.None)) }),
+      app_toml(""),
+      True,
+      seen(["case_1"], []),
+      seen(["case_1"], []),
+    ).failures
+    |> list.filter(string.contains(_, " has no inferred row read on "))
+  }
+  let rows_read = [
+    rowless("effects app.case_1 : []\n")
+      == list.map(["erlang", "javascript", "both", "a forced split"], fn(on) {
+      "control main has no inferred row read on " <> on
+    }),
+    rowless(rows) == [],
+  ]
+  let parsed =
+    inferred_rows(
+      "effects app.make : [L1] where returns : fn() -> [L2]\n"
+      <> "effects app.wrapped(cb: [cb]) : [cb]\n  where returns : fn() -> [L3]\n",
+    )
+  let clauses = [
+    dict.get(parsed, "make")
+      == Ok(Row(set.from_list(["L1"]), option.Some("fn() -> [L2]"))),
+    dict.get(parsed, "wrapped")
+      == Ok(Row(set.from_list(["cb"]), option.Some("fn() -> [L3]"))),
+  ]
+  case
+    list.filter(failing, fn(control) { control.1 == [] }),
+    complete,
+    list.all(clauses, fn(held) { held }),
+    list.all(rows_read, fn(held) { held }),
+    list.all(intervals, fn(held) { held })
+  {
+    [], [], True, True, True ->
+      Ok(
+        "oracle controls: each negative control fails, a complete reading passes, a reading of both targets lacking main's row fails on each, open and repeated intervals are read as such, short and wrapped clauses parse apart from the cost",
+      )
+    passed, _, _, _, _ ->
+      Error(
+        "oracle controls failed: "
+        <> string.join(
+          list.map(passed, fn(control) { control.0 <> " passed" }),
+          ", ",
+        )
+        <> " complete: "
+        <> string.join(complete, "; ")
+        <> " clauses: "
+        <> string.inspect(clauses)
+        <> " main rows: "
+        <> string.inspect(rows_read)
+        <> " intervals: "
+        <> string.inspect(intervals),
+      )
   }
 }
 
@@ -760,24 +926,31 @@ fn validate(
   cases: List(Case),
 ) -> Outcome {
   write_project(directory, target, cases)
-  case observed(directory, target) {
+  case observation(directory, target) {
     Error(output) ->
       Outcome(
         [target <> " project did not run:\n" <> output],
         0,
         list.length(cases),
       )
-    Ok(observed) -> compare(graded, directory, target, cases, observed)
+    Ok(seen) -> compare(graded, directory, target, cases, [#(target, seen)])
   }
 }
 
+// The labels each interval of `runs` printed, and every run's completion: each
+// case must run to its `END` on each run and have an inferred row, as `main`
+// must, and each row must hold what its interval printed.
 fn compare(
   graded: String,
   directory: String,
   target: String,
   cases: List(Case),
-  observed: Dict(String, Set(String)),
+  runs: List(#(String, Observation)),
 ) -> Outcome {
+  let observed =
+    list.fold(runs, dict.new(), fn(observed, run) {
+      dict.combine(observed, { run.1 }.labels, set.union)
+    })
   // A function that printed something refutes `check … : []`, which `check`
   // must then fail with a cost violation, over the spec as it stands before
   // `infer` writes it.
@@ -820,15 +993,13 @@ fn compare(
           )
       }
     })
-  let failed = case dict.get(answers, " infer") {
-    Ok(output) -> [
-      target <> ": infer failed:\n" <> string.concat(set.to_list(output)),
-    ]
-    Error(Nil) -> []
-  }
+  let functions = list.map(intervals, fn(interval) { interval.0 })
+  let unanswered =
+    row_complaints(target, ["main", ..functions], [#(target, answers)])
+  let unfinished = completion_complaints(target, functions, runs)
   let printed = dict.size(dict.delete(observed, "main"))
   Outcome(
-    list.flatten([failed, failures, refuted]),
+    list.flatten([unanswered, unfinished, failures, refuted]),
     printed,
     list.length(cases),
   )
@@ -1038,6 +1209,10 @@ pub fn run_ok(result: Result(fn() -> Nil, Nil)) -> Nil
 @external(javascript, \"../app_ffi.mjs\", \"run_any\")
 pub fn run_any(value: a) -> Nil
 
+@external(erlang, \"app_ffi\", \"run_deep\")
+@external(javascript, \"../app_ffi.mjs\", \"run_deep\")
+pub fn run_deep(value: a) -> Nil
+
 @external(erlang, \"app_ffi\", \"run_values\")
 @external(javascript, \"../app_ffi.mjs\", \"run_values\")
 pub fn run_values(map: a) -> Nil
@@ -1095,7 +1270,7 @@ pub fn run_crossed(f: fn() -> Nil, g: fn() -> Nil) -> Nil {
 const ffi_erl =
   "-module(app_ffi).
 -export([mark/1, run_all/1, run_first/1, run_box/1, run_boxes/1, project/2,
-         run_ok/1, run_any/1, run_values/1, printers/1, handle/1,
+         run_ok/1, run_any/1, run_deep/1, run_values/1, printers/1, handle/1,
          run_handle/1, dynamic_of/1, run_dynamic/1, ignore/1, run_fields/1,
          zero_of/1, hit/1]).
 mark(Text) -> io:format(\"~s~n\", [Text]), nil.
@@ -1109,6 +1284,10 @@ run_ok(_) -> nil.
 run_any(F) when is_function(F, 0) -> F(), nil;
 run_any(F) when is_function(F, 1) -> F(0), nil;
 run_any(_) -> nil.
+run_deep(F) when is_function(F, 0) -> F(), nil;
+run_deep(T) when is_tuple(T) ->
+    lists:foreach(fun run_deep/1, tuple_to_list(T)), nil;
+run_deep(_) -> nil.
 run_values(M) -> lists:foreach(fun(F) -> F() end, maps:values(M)), nil.
 printers(F) -> [F].
 handle(F) -> {handle, F}.
@@ -1138,6 +1317,7 @@ export function run_shared(f, g) { f(); g(); }
 export function run_crossed(f, _g) { f(); }
 export function run_ok(result) { if (result.isOk()) result[0](); }
 export function run_any(value) { if (typeof value === \"function\") value(0); }
+export function run_deep(value) { if (typeof value === \"function\") value(); else if (Array.isArray(value)) value.forEach(run_deep); }
 export function run_values(map) { map.forEach((value) => value()); }
 export function printers(f) { return toList([f]); }
 export function handle(f) { return { run: f }; }
@@ -1157,18 +1337,100 @@ fn answers(graded: String, directory: String) -> Dict(String, Set(String)) {
   case infer(graded, directory) {
     Error(output) -> dict.from_list([#(" infer", set.from_list([output]))])
     Ok(Nil) ->
-      read(directory <> "/app.graded")
-      |> string.split("\n")
-      |> list.filter_map(fn(line) {
-        use rest <- result.try(case line {
-          "effects app." <> rest -> Ok(rest)
-          _ -> Error(Nil)
-        })
-        use #(function, effects) <- result.map(string.split_once(rest, " : "))
-        #(function, effect_labels(effects))
-      })
-      |> dict.from_list
+      inferred_rows(read(directory <> "/app.graded"))
+      |> dict.map_values(fn(_, row) { row.cost })
   }
+}
+
+// One inferred statement, parsed once: the labels of its cost and the
+// operator its `where returns` clause states, wrapped onto a continuation or
+// not.
+type Row {
+  Row(cost: Set(String), returns: option.Option(String))
+}
+
+fn inferred_rows(spec: String) -> Dict(String, Row) {
+  statements(spec)
+  |> list.filter_map(fn(statement) {
+    use rest <- result.try(case statement {
+      "effects app." <> rest -> Ok(rest)
+      _ -> Error(Nil)
+    })
+    use #(head, tail) <- result.map(string.split_once(rest, " : "))
+    let function = string.split(head, "(") |> list.first |> result.unwrap(head)
+    let #(cost, returns) = case string.split_once(tail, " where returns : ") {
+      Ok(#(cost, clause)) -> #(cost, option.Some(clause))
+      Error(Nil) -> #(tail, option.None)
+    }
+    #(function, Row(effect_labels(cost), returns))
+  })
+  |> dict.from_list
+}
+
+// What each reading lacks: a reading whose `infer` failed, or that has no
+// row for one of `functions`, answers nothing and so cannot pass.
+fn row_complaints(
+  block: String,
+  functions: List(String),
+  readings: List(#(String, Dict(String, Set(String)))),
+) -> List(String) {
+  list.flat_map(readings, fn(reading) {
+    let #(on, answers) = reading
+    case dict.get(answers, " infer") {
+      Ok(output) -> [
+        block
+        <> " infer failed read on "
+        <> on
+        <> ":\n"
+        <> string.concat(set.to_list(output)),
+      ]
+      Error(Nil) ->
+        list.filter_map(functions, fn(function) {
+          case dict.has_key(answers, function) {
+            True -> Error(Nil)
+            False ->
+              Ok(
+                block
+                <> " "
+                <> function
+                <> " has no inferred row read on "
+                <> on,
+              )
+          }
+        })
+    }
+  })
+}
+
+// The cases of `functions` that did not run from their `BEGIN` to a matching
+// `END` on each target observed, and every interval the output did not open
+// and close once.
+fn completion_complaints(
+  block: String,
+  functions: List(String),
+  runs: List(#(String, Observation)),
+) -> List(String) {
+  list.flat_map(runs, fn(run) {
+    let #(target, observation) = run
+    list.append(
+      list.filter_map(functions, fn(function) {
+        case set.contains(observation.completed, function) {
+          True -> Error(Nil)
+          False ->
+            Ok(
+              block
+              <> " "
+              <> function
+              <> " did not run to its END on "
+              <> target,
+            )
+        }
+      }),
+      list.map(observation.malformed, fn(interval) {
+        block <> " " <> interval <> " on " <> target
+      }),
+    )
+  })
 }
 
 fn effect_labels(effects: String) -> Set(String) {
@@ -1181,11 +1443,21 @@ fn effect_labels(effects: String) -> Set(String) {
   |> set.from_list
 }
 
-// The labels each case printed while it ran.
-fn observed(
+// What one run showed: the labels each interval printed, the cases that ran
+// from their `BEGIN` to a matching `END`, and each interval the output did not
+// open and close once, as a phrase naming it.
+type Observation {
+  Observation(
+    labels: Dict(String, Set(String)),
+    completed: Set(String),
+    malformed: List(String),
+  )
+}
+
+fn observation(
   directory: String,
   target: String,
-) -> Result(Dict(String, Set(String)), String) {
+) -> Result(Observation, String) {
   use output <- result.map(
     shellout.command(
       run: "gleam",
@@ -1195,25 +1467,82 @@ fn observed(
     )
     |> result.map_error(fn(failure) { failure.1 }),
   )
-  let #(observed, _) =
+  observed(output)
+}
+
+// What a run printing `output` showed. An interval is malformed where another
+// case's `END` closes it, where another `BEGIN` or the end of the output leaves
+// it open, and where it begins a second time.
+fn observed(output: String) -> Observation {
+  let #(seen, current, _) =
     output
     |> string.split("\n")
-    |> list.fold(#(dict.new(), ""), fn(state, line) {
-      let #(observed, current) = state
-      case string.split(string.trim(line), " ") {
-        ["BEGIN", n] -> #(observed, "case_" <> n)
-        ["END", _] -> #(observed, "")
-        ["HIT", n] -> {
-          let observed = record(observed, "main", "L" <> n)
-          case current {
-            "" -> #(observed, current)
-            _ -> #(record(observed, current, "L" <> n), current)
+    |> list.fold(
+      #(Observation(dict.new(), set.new(), []), "", set.new()),
+      fn(state, line) {
+        let #(seen, current, begun) = state
+        case string.split(string.trim(line), " ") {
+          ["BEGIN", n] -> {
+            let interval = "case_" <> n
+            let open = case current {
+              "" -> []
+              _ -> [current <> " was left open when " <> interval <> " began"]
+            }
+            let repeated = case set.contains(begun, interval) {
+              True -> [interval <> " began more than once"]
+              False -> []
+            }
+            #(
+              Observation(
+                ..seen,
+                malformed: list.flatten([repeated, open, seen.malformed]),
+              ),
+              interval,
+              set.insert(begun, interval),
+            )
           }
+          ["END", n] ->
+            case current == "case_" <> n {
+              True -> #(
+                Observation(
+                  ..seen,
+                  completed: set.insert(seen.completed, current),
+                ),
+                "",
+                begun,
+              )
+              False -> #(
+                Observation(..seen, malformed: [
+                  current <> " was closed by another case",
+                  ..seen.malformed
+                ]),
+                "",
+                begun,
+              )
+            }
+          ["HIT", n] -> {
+            let labels = record(seen.labels, "main", "L" <> n)
+            case current {
+              "" -> #(Observation(..seen, labels:), current, begun)
+              _ -> #(
+                Observation(..seen, labels: record(labels, current, "L" <> n)),
+                current,
+                begun,
+              )
+            }
+          }
+          _ -> state
         }
-        _ -> state
-      }
-    })
-  observed
+      },
+    )
+  let open = case current {
+    "" -> []
+    _ -> [current <> " was left open at the end of the output"]
+  }
+  Observation(
+    ..seen,
+    malformed: list.reverse(list.append(open, seen.malformed)),
+  )
 }
 
 fn record(
@@ -1307,18 +1636,21 @@ fn boundary_cases(graded: String, directory: String) -> Outcome {
     directory <> "/src/app_leaves.erl",
     "-module(app_leaves).\n-export([leaf_1/0, leaf_2/0, leaf_3/0]).\nleaf_1() -> io:format(\"HIT 1~n\"), nil.\nleaf_2() -> io:format(\"HIT 2~n\"), nil.\nleaf_3() -> io:format(\"HIT 3~n\"), nil.\n",
   )
-  case observed(directory, "erlang") {
+  case observation(directory, "erlang") {
     Error(output) ->
       Outcome(
         ["module-boundary project did not run:\n" <> output],
         0,
         list.length(cases),
       )
-    Ok(observed) -> {
-      let fresh = compare(graded, directory, "erlang", cases, observed)
+    Ok(seen) -> {
+      let fresh =
+        compare(graded, directory, "erlang", cases, [#("erlang", seen)])
       // Read again over the spec the first reading wrote, committed.
       let committed =
-        compare(graded, directory, "erlang, spec committed", cases, observed)
+        compare(graded, directory, "erlang, spec committed", cases, [
+          #("erlang", seen),
+        ])
       Outcome(
         ..fresh,
         failures: list.append(fresh.failures, committed.failures),
@@ -1354,20 +1686,27 @@ fn result_clause_cases(graded: String, directory: String) -> Outcome {
       "fn call_3(f: fn() -> Nil, _n: Int) -> Nil {\n  f()\n}\n\npub fn make_3() -> fn(Int) -> Nil {\n  call_3(leaf_3, _)\n}\n\n",
       "",
     ),
+    Case(
+      "an unannotated producer",
+      "make_4()()",
+      "pub fn make_4() {\n  leaf_4\n}\n\n",
+      "",
+    ),
   ]
   write_project(directory, "erlang", cases)
-  case observed(directory, "erlang") {
+  case observation(directory, "erlang") {
     Error(output) ->
       Outcome(
         ["result-clause project did not run:\n" <> output],
         0,
         list.length(cases),
       )
-    Ok(observed) -> {
-      let outcome = compare(graded, directory, "erlang", cases, observed)
+    Ok(seen) -> {
+      let outcome =
+        compare(graded, directory, "erlang", cases, [#("erlang", seen)])
       let spec = read(directory <> "/app.graded")
       let producers =
-        list.map([1, 2, 3], fn(n) {
+        list.map([1, 2, 3, 4], fn(n) {
           let suffix = int.to_string(n)
           #("app.make_" <> suffix, "L" <> suffix)
         })
@@ -1378,7 +1717,7 @@ fn result_clause_cases(graded: String, directory: String) -> Outcome {
           let clause = returns_clause(spec, function)
           let case_ = "case_" <> string.drop_start(label, 1)
           case
-            dict.has_key(observed, case_),
+            dict.has_key(seen.labels, case_),
             set.contains(clause, label) || set.contains(clause, "Unknown")
           {
             True, True -> Error(Nil)
@@ -1417,13 +1756,6 @@ fn result_clause_cases(graded: String, directory: String) -> Outcome {
         #(True, _) -> []
         #(False, _) -> ["erlang: a producer's inferred line failed as a check"]
       }
-      // A quiet run whose `infer` cannot run still fails.
-      let controls = case
-        compare(graded <> "/missing", directory, "", [], dict.new()).failures
-      {
-        [] -> ["erlang: a failed infer passed a quiet run", ..controls]
-        [_, ..] -> controls
-      }
       Outcome(
         ..outcome,
         failures: list.flatten([outcome.failures, clauses, checks, controls]),
@@ -1432,11 +1764,347 @@ fn result_clause_cases(graded: String, directory: String) -> Outcome {
   }
 }
 
+// Function values read through summaries, each case `== <name>`, its body,
+// and after `--` its helpers, `%` standing for its number: exact on each
+// target alone and on both unless its name ends in `*`, where it is sound.
+const value_cases =
+  "
+== a closure applied
+let f = fn() { leaf_%() }
+  f()
+== a returned capture whose fixed argument prints, applied
+make_%()(1)
+--
+fn take_%(_side: Nil, _n: Int) -> Nil {
+  Nil
+}
+
+fn make_%() -> fn(Int) -> Nil {
+  take_%(leaf_%(), _)
+}
+== a callback handed a closure
+hand_%(fn(g) { g() })
+--
+fn hand_%(k: fn(fn() -> Nil) -> Nil) -> Nil {
+  k(fn() { leaf_%() })
+}
+== an alias of a declared runner
+let run = ffi.run_all
+  run([leaf_%])
+== a choice of a function and a closure
+let g = case flag_%() {
+    True -> call_%
+    False -> fn(_f: fn() -> Nil) { Nil }
+  }
+  g(leaf_%)
+--
+fn flag_%() -> Bool {
+  True
+}
+
+fn call_%(f: fn() -> Nil) -> Nil {
+  f()
+}
+== direct recursion
+loop_%(3, leaf_%)
+--
+fn loop_%(n: Int, f: fn() -> Nil) -> Nil {
+  case n {
+    0 -> f()
+    _ -> loop_%(n - 1, f)
+  }
+}
+== a record handed to itself *
+let r = Rec(rec_%)
+  r.run(r, 3)
+--
+pub type Rec {
+  Rec(run: fn(Rec, Int) -> Nil)
+}
+
+fn rec_%(r: Rec, n: Int) -> Nil {
+  case n {
+    0 -> leaf_%()
+    _ -> r.run(r, n - 1)
+  }
+}
+== a record handed to itself through a fresh closure *
+let r = Rec(rec_%)
+  r.run(r, 3)
+--
+fn rec_%(r: Rec, n: Int) -> Nil {
+  case n {
+    0 -> leaf_%()
+    _ -> {
+      let next = Rec(fn(s, m) { r.run(s, m) })
+      next.run(next, n - 1)
+    }
+  }
+}
+== a function stored in a record that rebuilds it
+repeat_%(3)
+--
+pub type Step% {
+  Step%(next: fn(Int) -> Nil)
+}
+
+fn repeat_%(n: Int) -> Nil {
+  case n {
+    0 -> leaf_%()
+    _ -> Step%(repeat_%).next(n - 1)
+  }
+}
+== a returned function that settles
+wrap_%(3)()
+--
+fn wrap_%(n: Int) -> fn() -> Nil {
+  case n {
+    0 -> leaf_%
+    _ -> wrap_%(n - 1)
+  }
+}
+== a result that nests what the step before returned *
+grow_%(3).next().next().next().next()
+--
+pub type Chain% {
+  Chain%(next: fn() -> Chain%)
+}
+
+fn stop_%() -> Chain% {
+  Chain%(stop_%)
+}
+
+fn grow_%(n: Int) -> Chain% {
+  case n {
+    0 ->
+      Chain%(fn() {
+        leaf_%()
+        stop_%()
+      })
+    _ -> {
+      let inner = grow_%(n - 1)
+      Chain%(fn() { inner })
+    }
+  }
+}
+"
+
+// Every case of `value_cases`; mutual recursion, and a returned function's,
+// in either order, and a quiet one; a chain of functions longer than the round
+// bound; a returned choice among as many functions as the join bound, and
+// one more, applied and handed to a runner, whose producer's clause names its
+// leaf alone; a function nested in as many tuples as a value is read through,
+// and in one more, which reads exactly `[Unknown]`; and a fan of call sites
+// within the work allowance, and one past it. The fan past the allowance is the
+// one summary that widens, read by its case and by `main`, and no other case
+// widens one. A case named with `*` is exact on no reading.
+fn function_value_cases(graded: String, root: String) -> Outcome {
+  let mutual = fn(order) {
+    let ping =
+      "fn ping_%(n: Int, f: fn() -> Nil) -> Nil {\n  pong_%(n, f)\n}\n\n"
+    let pong =
+      "fn pong_%(n: Int, f: fn() -> Nil) -> Nil {\n  case n {\n    0 -> f()\n    _ -> ping_%(n - 1, f)\n  }\n}\n\n"
+    "\n== mutual recursion\nping_%(3, leaf_%)\n--\n" <> order(ping, pong)
+  }
+  let returned = fn(name, base, order) {
+    let make = "fn make_%() -> fn(Int) -> Nil {\n  step_%\n}\n\n"
+    let step =
+      "fn step_%(n: Int) -> Nil {\n  case n {\n    0 -> "
+      <> base
+      <> "\n    _ -> make_%()(n - 1)\n  }\n}\n\n"
+    "\n== a returned function's recursion, "
+    <> name
+    <> "\nmake_%()(3)\n--\n"
+    <> order(make, step)
+  }
+  let chain =
+    list.map(numbers(flow.round_bound), fn(k) {
+      let next = int.to_string(k % flow.round_bound + 1)
+      let call = case k == flow.round_bound {
+        True ->
+          "case n {\n    0 -> leaf_%()\n    _ -> chain_%_"
+          <> next
+          <> "(n - 1)\n  }"
+        False -> "chain_%_" <> next <> "(n)"
+      }
+      "fn chain_%_"
+      <> int.to_string(k)
+      <> "(n: Int) -> Nil {\n  "
+      <> call
+      <> "\n}\n\n"
+    })
+  let fan = fn(width) {
+    let vias =
+      list.map(numbers(width), fn(k) {
+        let via = "via_%_" <> int.to_string(k)
+        #(
+          "    " <> int.to_string(k) <> " -> " <> via <> "\n",
+          "fn " <> via <> "() -> Nil {\n  leaf_%()\n}\n\n",
+        )
+      })
+    "\n== a returned choice of "
+    <> int.to_string(width)
+    <> " functions\npick_%(1)()\n  ffi.run_all([pick_%(1)])\n--\n"
+    <> "pub fn pick_%(n: Int) -> fn() -> Nil {\n  case n {\n"
+    <> string.concat(list.map(vias, pair.first))
+    <> "    _ -> via_%_1\n  }\n}\n\n"
+    <> string.concat(list.map(vias, pair.second))
+  }
+  let nest = fn(name, depth) {
+    "\n== "
+    <> name
+    <> "\nffi.run_deep("
+    <> string.repeat("#(", depth)
+    <> "leaf_%"
+    <> string.repeat(")", depth)
+    <> ")\n--\n"
+  }
+  let sites = fn(name, count) {
+    "\n== a fan "
+    <> name
+    <> "\nfan_%(1)\n--\nfn wide_%() -> Nil {\n  leaf_%()\n"
+    <> string.concat(
+      list.map(numbers(fan_contributors), fn(k) {
+        "  ffi.run_any(" <> int.to_string(k) <> ")\n"
+      }),
+    )
+    <> "}\n\nfn fan_%(n: Int) -> Nil {\n  case n {\n"
+    <> string.concat(
+      list.map(numbers(count), fn(k) {
+        "    " <> int.to_string(k) <> " -> wide_%()\n"
+      }),
+    )
+    <> "    _ -> Nil\n  }\n}\n\n"
+  }
+  let text =
+    value_cases
+    <> mutual(fn(a, b) { a <> b })
+    <> mutual(fn(a, b) { b <> a })
+    <> returned("producer first", "leaf_%()", fn(a, b) { a <> b })
+    <> returned("producer last", "leaf_%()", fn(a, b) { b <> a })
+    <> returned("quiet", "Nil", fn(a, b) { a <> b })
+    <> "\n== a chain past the round bound\nchain_%_1(1)\n--\n"
+    <> string.concat(chain)
+    <> fan(latent.join_bound)
+    <> fan(latent.join_bound + 1)
+    <> nest("a function as deep as a value is read", latent.depth_bound)
+    <> nest("a function one level deeper, [Unknown]", latent.depth_bound + 1)
+    <> sites(
+      "within the work allowance",
+      flow.work_bound / { 8 * fan_contributors },
+    )
+    <> sites(
+      "past the work allowance *",
+      flow.work_bound / fan_contributors + 1,
+    )
+  let cells =
+    string.split(text, "\n== ")
+    |> list.drop(1)
+    |> list.index_map(fn(section, index) {
+      let number = int.to_string(index + 1)
+      let assert Ok(#(name, rest)) = string.split_once(section, "\n")
+      let #(body, helpers) =
+        string.split_once(rest, "\n--\n") |> result.unwrap(#(rest, ""))
+      let fill = fn(text) { string.replace(text, "%", number) }
+      let every = ["erlang", "javascript", "both"]
+      #(
+        Case(name, fill(string.trim_end(body)), fill(helpers) <> "\n", ""),
+        case
+          string.ends_with(name, "*"),
+          string.ends_with(name, ", [Unknown]")
+        {
+          True, _ -> Exact([], option.None)
+          False, True -> Exact(every, option.Some(set.from_list(["Unknown"])))
+          False, False -> Exact(every, option.None)
+        },
+      )
+    })
+  let directory = root <> "/app"
+  write_project(directory, "erlang", list.map(cells, fn(cell) { cell.0 }))
+  let outcome =
+    exact_readings_outcome(
+      "function values",
+      graded,
+      directory,
+      cells,
+      app_toml(""),
+      False,
+    )
+  let spec = read(directory <> "/app.graded")
+  let clauses =
+    list.index_map(cells, fn(cell, index) {
+      let n = int.to_string(index + 1)
+      let clause = returns_clause(spec, "app.pick_" <> n)
+      case
+        clause == set.from_list(["L" <> n])
+        || !string.starts_with({ cell.0 }.name, "a returned choice")
+      {
+        True -> []
+        False -> ["both pick_" <> n <> ": its clause names " <> labels(clause)]
+      }
+    })
+  let widened =
+    list.index_map(cells, fn(cell, index) {
+      let n = int.to_string(index + 1)
+      case string.starts_with({ cell.0 }.name, "a fan past") {
+        True ->
+          list.map(["app.case_" <> n, "app.main"], fn(reader) {
+            #(reader, "app.fan_" <> n, "widened-summary:work")
+          })
+        False -> []
+      }
+    })
+    |> list.flatten
+    |> set.from_list
+  let widening = case widened_rows(directory) {
+    Ok(rows) if rows == widened -> []
+    Ok(rows) -> [
+      "widened summaries: expected "
+      <> string.inspect(set.to_list(widened))
+      <> ", read "
+      <> string.inspect(set.to_list(rows)),
+    ]
+    Error(message) -> ["widened summaries: " <> message]
+  }
+  Outcome(
+    ..outcome,
+    failures: list.flatten([outcome.failures, widening, ..clauses]),
+  )
+}
+
+// How many contributors each call site of a fan case reads.
+const fan_contributors = 500
+
+// Each public function beside every summary a contributor of its widened, and
+// the reason the census records for it, read through this checkout whatever
+// `--graded` selects.
+fn widened_rows(
+  directory: String,
+) -> Result(Set(#(String, String, String)), String) {
+  use root <- result.map(
+    graded.census_root(directory) |> result.map_error(string.inspect),
+  )
+  set.from_list({
+    use #(function, sources) <- list.flat_map(root.unknown_sources)
+    use source <- list.filter_map(sources)
+    let reason = answer_census.reason(source.reason)
+    case string.starts_with(reason, "widened-summary") {
+      True ->
+        Ok(#(
+          function,
+          source.call.module <> "." <> source.call.function,
+          reason,
+        ))
+      False -> Error(Nil)
+    }
+  })
+}
+
 // The labels the `where returns` clause of `function`'s inferred line names.
 fn returns_clause(spec: String, function: String) -> Set(String) {
-  statement_for(spec, function)
-  |> result.try(string.split_once(_, " where returns : "))
-  |> result.map(fn(pair) { stated_set(pair.1) })
+  dict.get(inferred_rows(spec), string.drop_start(function, 4))
+  |> result.try(fn(row) { option.to_result(row.returns, Nil) })
+  |> result.map(stated_set)
   |> result.unwrap(set.new())
 }
 
@@ -1497,15 +2165,12 @@ fn validate_both(
 }
 
 fn run_both(graded: String, directory: String, cases: List(Case)) -> Outcome {
-  case observed(directory, "erlang"), observed(directory, "javascript") {
+  case observation(directory, "erlang"), observation(directory, "javascript") {
     Ok(erlang), Ok(javascript) ->
-      compare(
-        graded,
-        directory,
-        "two-target",
-        cases,
-        dict.combine(erlang, javascript, set.union),
-      )
+      compare(graded, directory, "two-target", cases, [
+        #("erlang", erlang),
+        #("javascript", javascript),
+      ])
     Error(output), _ | _, Error(output) ->
       Outcome(
         ["two-target project did not run:\n" <> output],
@@ -2418,14 +3083,16 @@ fn publication_cases(graded: String, root: String) -> Outcome {
       }
     })
   write(directory <> "/gleam.toml", toml("[\"erlang\", \"javascript\"]"))
-  case observed(directory, "erlang"), observed(directory, "javascript") {
+  case observation(directory, "erlang"), observation(directory, "javascript") {
     Error(output), _ | _, Error(output) ->
       Outcome(
         ["published-spec consumer did not run:\n" <> output],
         0,
         list.length(cases),
       )
-    Ok(erlang), Ok(javascript) -> {
+    Ok(erlang_run), Ok(javascript_run) -> {
+      let erlang = erlang_run.labels
+      let javascript = javascript_run.labels
       // Each answer's labels, beside the names whose query declined: every
       // function queried is built on each target the app is read on.
       let direct = fn(on: String) {
@@ -2642,8 +3309,21 @@ fn publication_cases(graded: String, root: String) -> Outcome {
             ]
           }
         })
+      let functions =
+        list.index_map(cases, fn(_, index) {
+          "case_" <> int.to_string(index + 1)
+        })
       Outcome(
         list.flatten([
+          row_complaints("published", ["main", ..functions], [
+            #("erlang", erlang_only),
+            #("javascript", javascript_only),
+            #("both", both),
+          ]),
+          completion_complaints("published", functions, [
+            #("erlang", erlang_run),
+            #("javascript", javascript_run),
+          ]),
           failures,
           direct_failures,
           both_declined,
@@ -2957,8 +3637,8 @@ fn installed_cases(graded: String, root: String) -> Outcome {
   )
   case
     downloaded,
-    observed(directory, "erlang"),
-    observed(directory, "javascript")
+    observation(directory, "erlang"),
+    observation(directory, "javascript")
   {
     Error(failure), _, _ ->
       Outcome(
@@ -2972,7 +3652,9 @@ fn installed_cases(graded: String, root: String) -> Outcome {
         0,
         list.length(cases),
       )
-    Ok(_), Ok(erlang), Ok(javascript) -> {
+    Ok(_), Ok(erlang_run), Ok(javascript_run) -> {
+      let erlang = erlang_run.labels
+      let javascript = javascript_run.labels
       let both = answers(graded, directory)
       let both_spec = read(directory <> "/app.graded")
       write(directory <> "/gleam.toml", toml("[\"erlang\"]"))
@@ -3024,8 +3706,24 @@ fn installed_cases(graded: String, root: String) -> Outcome {
           })
             |> dict.from_list,
         )
+      let functions =
+        list.index_map(cases, fn(_, index) {
+          "case_" <> int.to_string(index + 1)
+        })
       Outcome(
-        list.append(failures, inconsistent),
+        list.flatten([
+          row_complaints("installed", ["main", ..functions], [
+            #("erlang", erlang_only),
+            #("javascript", javascript_only),
+            #("both", both),
+          ]),
+          completion_complaints("installed", functions, [
+            #("erlang", erlang_run),
+            #("javascript", javascript_run),
+          ]),
+          failures,
+          inconsistent,
+        ]),
         dict.size(dict.delete(printed, "main")),
         list.length(cases),
       )
@@ -3178,123 +3876,193 @@ fn readings_outcome(
   toml: fn(String) -> String,
   split: Bool,
 ) -> Outcome {
-  case observed(directory, "erlang"), observed(directory, "javascript") {
+  exact_readings_outcome(
+    block,
+    graded,
+    directory,
+    list.map(cases, fn(pair) { #(pair.0, Exact(pair.1, option.None)) }),
+    toml,
+    split,
+  )
+}
+
+// The readings a case's answer is exact on, and what it is there: `answer`
+// where one is given, what the runs printed otherwise.
+type Exact {
+  Exact(on: List(String), answer: option.Option(Set(String)))
+}
+
+// `readings_outcome` with each case's answer exact as its `Exact` states.
+fn exact_readings_outcome(
+  block: String,
+  graded: String,
+  directory: String,
+  cases: List(#(Case, Exact)),
+  toml: fn(String) -> String,
+  split: Bool,
+) -> Outcome {
+  case observation(directory, "erlang"), observation(directory, "javascript") {
     Error(output), _ | _, Error(output) ->
       Outcome([block <> " app did not run:\n" <> output], 0, list.length(cases))
-    Ok(erlang), Ok(javascript) -> {
-      // Each reading starts from the spec as written: `infer` on one target
-      // deletes a declaration over an external that target does not build.
-      let written = read(directory <> "/app.graded")
-      let reading = fn(targets) {
-        write(directory <> "/gleam.toml", toml(targets))
-        write(directory <> "/app.graded", written)
-        answers(graded, directory)
-      }
-      let erlang_only = reading("[\"erlang\"]")
-      let javascript_only = reading("[\"javascript\"]")
-      let both = reading("[\"erlang\", \"javascript\"]")
-      let both_spec = read(directory <> "/app.graded")
-      let split_both = case split {
-        False -> option.None
-        True -> {
-          let source = read(directory <> "/src/app.gleam")
-          write(directory <> "/src/app.gleam", source <> split_pair)
-          let answers = reading("[\"erlang\", \"javascript\"]")
-          write(directory <> "/src/app.gleam", source)
-          option.Some(answers)
-        }
-      }
-      let printed = dict.combine(erlang, javascript, set.union)
-      let failures =
-        list.index_map(cases, fn(pair, index) { #(index + 1, pair) })
-        |> list.flat_map(fn(numbered) {
-          let #(n, #(case_, exact)) = numbered
-          let function = "case_" <> int.to_string(n)
-          let get = fn(answers) {
-            dict.get(answers, function) |> result.unwrap(set.new())
-          }
-          let complaint = fn(what) {
-            block <> " " <> function <> " (" <> case_.name <> ") " <> what
-          }
-          [
-            #("erlang", get(erlang_only), get(erlang)),
-            #("javascript", get(javascript_only), get(javascript)),
-            #("both", get(both), get(printed)),
-            ..case split_both {
-              option.Some(split) -> [
-                #("a forced split", get(split), get(printed)),
-              ]
-              option.None -> []
-            }
-          ]
-          |> list.filter_map(fn(reading) {
-            let #(on, answer, printed) = reading
-            let missing =
-              set.to_list(printed)
-              |> list.filter(fn(label) { !set.contains(answer, label) })
-            let unsound = missing != [] && !set.contains(answer, "Unknown")
-            let inexact = list.contains(exact, on) && answer != printed
-            case unsound || inexact {
-              True ->
-                Ok(complaint(
-                  "read on "
-                  <> on
-                  <> ": printed "
-                  <> labels(printed)
-                  <> ", answered "
-                  <> labels(answer),
-                ))
-              False -> Error(Nil)
-            }
-          })
-          |> list.append(
-            case
-              get(both) == set.union(get(erlang_only), get(javascript_only))
-            {
-              True -> []
-              False -> [
-                complaint(
-                  "on both targets answered "
-                  <> labels(get(both))
-                  <> ", the join of each alone "
-                  <> labels(set.union(get(erlang_only), get(javascript_only))),
-                ),
-              ]
-            },
-          )
-          |> list.append(case split_both {
-            option.Some(split) ->
-              case get(split) == get(both) {
-                True -> []
-                False -> [
-                  complaint(
-                    "on a forced split answered "
-                    <> labels(get(split))
-                    <> ", the single pass "
-                    <> labels(get(both)),
-                  ),
-                ]
-              }
-            option.None -> []
-          })
-        })
-      let inconsistent =
-        consistency_failures(
-          block,
-          directory,
-          both_spec,
-          list.index_map(cases, fn(pair, index) {
-            #("app.case_" <> int.to_string(index + 1), { pair.0 }.name)
-          })
-            |> dict.from_list,
-        )
-      Outcome(
-        list.append(failures, inconsistent),
-        dict.size(dict.delete(printed, "main")),
-        list.length(cases),
+    Ok(erlang_run), Ok(javascript_run) ->
+      read_readings(
+        block,
+        graded,
+        directory,
+        cases,
+        toml,
+        split,
+        erlang_run,
+        javascript_run,
       )
+  }
+}
+
+// `readings_outcome` over what the app's runs on each target showed. Every
+// reading has a row for `main` and for each case.
+fn read_readings(
+  block: String,
+  graded: String,
+  directory: String,
+  cases: List(#(Case, Exact)),
+  toml: fn(String) -> String,
+  split: Bool,
+  erlang_run: Observation,
+  javascript_run: Observation,
+) -> Outcome {
+  let erlang = erlang_run.labels
+  let javascript = javascript_run.labels
+  // Each reading starts from the spec as written: `infer` on one target
+  // deletes a declaration over an external that target does not build.
+  let written = read(directory <> "/app.graded")
+  let reading = fn(targets) {
+    write(directory <> "/gleam.toml", toml(targets))
+    write(directory <> "/app.graded", written)
+    answers(graded, directory)
+  }
+  let erlang_only = reading("[\"erlang\"]")
+  let javascript_only = reading("[\"javascript\"]")
+  let both = reading("[\"erlang\", \"javascript\"]")
+  let both_spec = read(directory <> "/app.graded")
+  let split_both = case split {
+    False -> option.None
+    True -> {
+      let source = read(directory <> "/src/app.gleam")
+      write(directory <> "/src/app.gleam", source <> split_pair)
+      let answers = reading("[\"erlang\", \"javascript\"]")
+      write(directory <> "/src/app.gleam", source)
+      option.Some(answers)
     }
   }
+  let printed = dict.combine(erlang, javascript, set.union)
+  let failures =
+    list.index_map(cases, fn(pair, index) { #(index + 1, pair) })
+    |> list.flat_map(fn(numbered) {
+      let #(n, #(case_, exact)) = numbered
+      let function = "case_" <> int.to_string(n)
+      let get = fn(answers) {
+        dict.get(answers, function) |> result.unwrap(set.new())
+      }
+      let complaint = fn(what) {
+        block <> " " <> function <> " (" <> case_.name <> ") " <> what
+      }
+      [
+        #("erlang", get(erlang_only), get(erlang)),
+        #("javascript", get(javascript_only), get(javascript)),
+        #("both", get(both), get(printed)),
+        ..case split_both {
+          option.Some(split) -> [
+            #("a forced split", get(split), get(printed)),
+          ]
+          option.None -> []
+        }
+      ]
+      |> list.filter_map(fn(reading) {
+        let #(on, answer, printed) = reading
+        let missing =
+          set.to_list(printed)
+          |> list.filter(fn(label) { !set.contains(answer, label) })
+        let unsound = missing != [] && !set.contains(answer, "Unknown")
+        let expected = option.unwrap(exact.answer, printed)
+        let inexact = list.contains(exact.on, on) && answer != expected
+        case unsound || inexact {
+          True ->
+            Ok(complaint(
+              "read on "
+              <> on
+              <> ": printed "
+              <> labels(printed)
+              <> ", answered "
+              <> labels(answer)
+              <> case exact.answer {
+                option.Some(_) -> ", exactly " <> labels(expected)
+                option.None -> ""
+              },
+            ))
+          False -> Error(Nil)
+        }
+      })
+      |> list.append(
+        case get(both) == set.union(get(erlang_only), get(javascript_only)) {
+          True -> []
+          False -> [
+            complaint(
+              "on both targets answered "
+              <> labels(get(both))
+              <> ", the join of each alone "
+              <> labels(set.union(get(erlang_only), get(javascript_only))),
+            ),
+          ]
+        },
+      )
+      |> list.append(case split_both {
+        option.Some(split) ->
+          case get(split) == get(both) {
+            True -> []
+            False -> [
+              complaint(
+                "on a forced split answered "
+                <> labels(get(split))
+                <> ", the single pass "
+                <> labels(get(both)),
+              ),
+            ]
+          }
+        option.None -> []
+      })
+    })
+  let inconsistent =
+    consistency_failures(
+      block,
+      directory,
+      both_spec,
+      list.index_map(cases, fn(pair, index) {
+        #("app.case_" <> int.to_string(index + 1), { pair.0 }.name)
+      })
+        |> dict.from_list,
+    )
+  let functions =
+    list.index_map(cases, fn(_, index) { "case_" <> int.to_string(index + 1) })
+  let unanswered =
+    row_complaints(block, ["main", ..functions], [
+      #("erlang", erlang_only),
+      #("javascript", javascript_only),
+      #("both", both),
+      ..case split_both {
+        option.Some(split) -> [#("a forced split", split)]
+        option.None -> []
+      }
+    ])
+  let unfinished =
+    completion_complaints(block, functions, [
+      #("erlang", erlang_run),
+      #("javascript", javascript_run),
+    ])
+  Outcome(
+    list.flatten([unanswered, unfinished, failures, inconsistent]),
+    dict.size(dict.delete(printed, "main")),
+    list.length(cases),
+  )
 }
 
 // An unused function defined once per target, which has a package read on
@@ -4523,12 +5291,13 @@ fn kind_control(graded: String, root: String) -> List(String) {
   let toml = app_toml("tr_kind = { path = \"../tr_kind\" }\n")
   write(directory <> "/gleam.toml", toml("[\"erlang\"]"))
   let written = read(directory <> "/app.graded")
-  case observed(directory, "erlang") {
+  case observation(directory, "erlang") {
     Error(output) -> ["kind control app did not run:\n" <> output]
-    Ok(printed) -> {
-      let printed = dict.get(printed, "case_1") |> result.unwrap(set.new())
+    Ok(run) -> {
+      let printed = dict.get(run.labels, "case_1") |> result.unwrap(set.new())
+      let erlang_answers = answers(graded, directory)
       let erlang =
-        dict.get(answers(graded, directory), "case_1")
+        dict.get(erlang_answers, "case_1")
         |> result.unwrap(set.new())
       write(directory <> "/app.graded", written)
       write(directory <> "/gleam.toml", toml("[\"erlang\", \"javascript\"]"))
@@ -4577,6 +5346,16 @@ fn kind_control(graded: String, root: String) -> List(String) {
         },
       ]
       |> list.filter_map(fn(failure) { failure })
+      |> list.append(
+        row_complaints("translation kind control", ["main", "case_1"], [
+          #("erlang", erlang_answers),
+        ]),
+      )
+      |> list.append(
+        completion_complaints("translation kind control", ["case_1"], [
+          #("erlang", run),
+        ]),
+      )
     }
   }
 }
@@ -7784,14 +8563,16 @@ fn matrix_cases(graded: String, root: String) -> Outcome {
     <> "\n"
   }
   write(directory <> "/gleam.toml", toml("[\"erlang\", \"javascript\"]"))
-  case observed(directory, "erlang"), observed(directory, "javascript") {
+  case observation(directory, "erlang"), observation(directory, "javascript") {
     Error(output), _ | _, Error(output) ->
       Outcome(
         ["two-target matrix did not run:\n" <> output],
         0,
         list.length(cases),
       )
-    Ok(erlang), Ok(javascript) -> {
+    Ok(erlang_run), Ok(javascript_run) -> {
+      let erlang = erlang_run.labels
+      let javascript = javascript_run.labels
       let printed = dict.combine(erlang, javascript, set.union)
       let both = answers(graded, directory)
       let both_spec = read(directory <> "/app.graded")
@@ -7842,8 +8623,24 @@ fn matrix_cases(graded: String, root: String) -> Outcome {
               )
           }
         })
+      let functions =
+        list.index_map(cases, fn(_, index) {
+          "case_" <> int.to_string(index + 1)
+        })
       Outcome(
-        list.append(failures, inconsistent),
+        list.flatten([
+          row_complaints("matrix", ["main", ..functions], [
+            #("erlang", erlang_only),
+            #("javascript", javascript_only),
+            #("both", both),
+          ]),
+          completion_complaints("matrix", functions, [
+            #("erlang", erlang_run),
+            #("javascript", javascript_run),
+          ]),
+          failures,
+          inconsistent,
+        ]),
         dict.size(dict.delete(printed, "main")),
         list.length(cases),
       )
@@ -7898,6 +8695,26 @@ fn consistency_failures(
   let over_nothing =
     checked(list.map(ground, fn(line) { "check " <> line.0 <> " : []\n" }))
   write(spec_path, spec)
+  // A check run that errors answers nothing: it is a failure of its own, never
+  // an empty set of violations.
+  let errors =
+    [
+      #("its inferred lines as checks", over_answer),
+      #("checks against []", over_nothing),
+    ]
+    |> list.filter_map(fn(run) {
+      case run.1 {
+        Ok(_) -> Error(Nil)
+        Error(error) ->
+          Ok(block <> ": `check` of " <> run.0 <> " failed: " <> error)
+      }
+    })
+  let over_answer = result.unwrap(over_answer, set.new())
+  let over_nothing = result.unwrap(over_nothing, set.new())
+  let empty = case lines {
+    [] -> [block <> ": the spec read on both targets has no inferred row"]
+    [_, ..] -> []
+  }
   let paths = list.map(lines, fn(line) { line.0 })
   let whys =
     graded.run_why_each(directory, paths)
@@ -7905,6 +8722,7 @@ fn consistency_failures(
     |> dict.from_list
   let effects =
     names_or_error(dict.from_list(graded.run_effect_each(directory, paths)))
+  use <- list_prefixed(list.append(errors, empty))
   list.flat_map(lines, fn(line) {
     let #(path, rest) = line
     let complaint = fn(what) {
@@ -7976,6 +8794,10 @@ fn consistency_failures(
   })
 }
 
+fn list_prefixed(first: List(a), rest: fn() -> List(a)) -> List(a) {
+  list.append(first, rest())
+}
+
 fn names_or_error(answers: Dict(String, Result(v, a))) -> Dict(String, v) {
   dict.fold(answers, dict.new(), fn(acc, name, answered) {
     case answered {
@@ -8020,20 +8842,22 @@ fn effects_part(rest: String) -> Set(String) {
 
 // The functions a `check` of the project reports a violation for, by their
 // module-qualified names.
-fn violating_functions(directory: String) -> Set(String) {
+fn violating_functions(directory: String) -> Result(Set(String), String) {
   case graded.run(directory) {
-    Error(_) -> set.new()
+    Error(error) -> Error(string.inspect(error))
     Ok(reports) ->
-      list.flat_map(reports, fn(report) {
-        let module = module_of_file(report.file)
-        list.filter_map(report.violations, fn(line) {
-          use #(_file, rest) <- result.try(string.split_once(line, ": "))
-          string.split(rest, " ")
-          |> list.first
-          |> result.map(fn(function) { module <> "." <> function })
+      Ok(
+        list.flat_map(reports, fn(report) {
+          let module = module_of_file(report.file)
+          list.filter_map(report.violations, fn(line) {
+            use #(_file, rest) <- result.try(string.split_once(line, ": "))
+            string.split(rest, " ")
+            |> list.first
+            |> result.map(fn(function) { module <> "." <> function })
+          })
         })
-      })
-      |> set.from_list
+        |> set.from_list,
+      )
   }
 }
 

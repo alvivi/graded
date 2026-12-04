@@ -445,6 +445,7 @@ the reason:
 | `not a call target: <kind>` | the resolution is a local binding, a constructor, or a module constant |
 | `receiver type is not nominal` | a field of a type with no nominal identity, which nothing can key |
 | `resolved to <name>, which is not this site's target` | see [identity mismatches](#identity-mismatches) |
+| `read otherwise on <target>` | girard read the module once per target, and that target's reading of the enclosing definition resolves the access differently, or declines it |
 
 The worked example is under [skipped](#skipped). The general fix is to stop the
 shadowing — rename the parameter, or alias the import — which moves the row into

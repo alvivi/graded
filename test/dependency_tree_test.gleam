@@ -4,11 +4,13 @@
 // which the compiler does not read, and deleted afterwards.
 
 import gleam/dict
+import gleam/int
 import gleam/list
 import gleam/string
 import gleeunit/should
 import graded
 import graded/internal/config
+import graded/internal/latent
 import graded/internal/types
 import simplifile
 import support
@@ -1722,4 +1724,903 @@ pub fn one_function_gains_a_resolution_and_a_callback_charge_test() {
     "a.fa",
   )
   |> should.equal("effects a.fa : [Stdout, Unknown]")
+}
+
+// A native producer handing back what a newly loaded package's producer
+// returns, and a consumer applying it: the producer's clause and the
+// application, read fresh and again over the spec `infer` regenerates. Where
+// the run reads the producer's tail unresolved with and without the package,
+// it has no clause and the application reads `[Unknown]`; where the package's
+// reading resolves, that reading is kept. justin's written return type names
+// an alias of its own, which leaves its callback position undecided, and
+// girard skips `make`'s echo pipeline: the clause binds in order, as with no
+// evidence, so `make` keeps it whether justin is newly loaded or declared by
+// path.
+pub fn a_producers_clause_over_a_newly_loaded_producer_test() {
+  let lines = fn(justin_source) {
+    let root =
+      tree_with_sources(justin_tree, [
+        #("app", [
+          #("app.graded", "assume app.say : [Stdout]\n"),
+          #(
+            "src/app.gleam",
+            "import justin\n\n"
+              <> say_external
+              <> "\npub fn get() -> fn() -> Nil {\n  justin.make(say)\n}\n\npub fn go() -> Nil {\n  get()()\n}\n",
+          ),
+        ]),
+        #("justin", [#("src/justin.gleam", justin_source)]),
+      ])
+    let read = fn() {
+      #(effect_line(root, "app.get"), effect_line(root, "app.go"))
+    }
+    let fresh = read()
+    let assert Ok(Nil) = graded.run_infer(root)
+    let regenerated = read()
+    support.cleanup(root <> "/..")
+    #(fresh, regenerated)
+  }
+  let unresolved =
+    "@external(erlang, \"j\", \"make\")\n@external(javascript, \"j\", \"make\")\npub fn make(f: fn() -> Nil) -> fn() -> Nil\n"
+  // An undeclared external runs what it is handed, so `get` pays `say`.
+  let both = #(
+    "effects app.get : [Stdout]",
+    "effects app.go : [Stdout, Unknown]",
+  )
+  lines(unresolved) |> should.equal(#(both, both))
+  let resolved =
+    "pub fn make(f: fn() -> Nil) -> fn() -> Nil {\n  fn() { f() }\n}\n"
+  let both = #(
+    "effects app.get : [] where returns : [Stdout]",
+    "effects app.go : [Stdout]",
+  )
+  lines(resolved) |> should.equal(#(both, both))
+  let clause = #(
+    "effects app.make : [Stderr] where returns : fn(f) -> [f]",
+    "effects app.go : [Stderr, Stdout]",
+    0,
+  )
+  adoption_reads(adoption_app(""), [], aliased_justin, False)
+  |> should.equal(#(clause, clause))
+  adoption_reads(adoption_app(""), [], aliased_justin, True)
+  |> should.equal(#(clause, clause))
+}
+
+// Calls that bind nothing in the producer's clause beside it, reading
+// differently with and without the newly loaded package: `skip`, a choice of
+// two quiet functions called in place, whose two calls share a span; and a
+// field call on a record justin builds, which reads the quiet function with
+// justin's builders and the record's field without them. Fresh and over the
+// spec `infer` regenerates, `make` keeps its clause and both checks pass.
+pub fn calls_beside_a_producers_clause_keep_it_test() {
+  let clause = #(
+    "effects app.make : [Stderr] where returns : fn(f) -> [f]",
+    "effects app.go : [Stderr, Stdout]",
+    0,
+  )
+  adoption_reads(
+    adoption_app("  let skip = case n { 0 -> one() _ -> two() }\n  skip()\n"),
+    [],
+    aliased_justin,
+    False,
+  )
+  |> should.equal(#(clause, clause))
+  adoption_reads(
+    "import app/leaf\n"
+      <> adoption_app("  let box = justin.wrap(leaf.quiet)\n  box.run()\n"),
+    [#("src/app/leaf.gleam", "pub fn quiet() -> Nil { Nil }\n")],
+    aliased_justin
+      <> "\npub type Box { Box(run: fn() -> Nil) }\n\npub fn wrap(run: fn() -> Nil) -> Box { Box(run) }\n",
+    False,
+  )
+  |> should.equal(#(clause, clause))
+}
+
+const aliased_justin =
+  "import justin/types as jt\n\npub fn make() -> fn(jt.Callback) -> Nil {\n  fn(run) { run() }\n}\n"
+
+// A producer returning `justin.make()` after `prefix`, past an echo pipeline
+// girard skips, and a consumer applying what it returns to the printer.
+fn adoption_app(prefix: String) -> String {
+  "import justin\n\n"
+  <> say_external
+  <> "\nfn id(x: a) -> a { x }\n\nfn one() -> fn() -> Nil { fn() { Nil } }\n\nfn two() -> fn() -> Nil { fn() { Nil } }\n\npub fn make(n: Int) -> fn(fn() -> Nil) -> Nil {\n"
+  <> prefix
+  <> "  let _ = n |> echo as \"message\" |> id\n  justin.make()\n}\n\npub fn go() -> Nil { make(1)(say) }\n"
+}
+
+// `make`'s and `go`'s lines and the violation count, fresh and over the spec
+// `infer` regenerates, with justin version-routed or declared by path.
+fn adoption_reads(
+  app: String,
+  app_files: List(#(String, String)),
+  justin: String,
+  by_path: Bool,
+) -> #(#(String, String, Int), #(String, String, Int)) {
+  let root =
+    routed_tree(
+      [
+        #(
+          "app.graded",
+          "assume justin.make : [] where returns : fn(f) -> [f]\nassume app.say : [Stdout]\ncheck app.make : [Stderr] where returns : fn(f) -> [f]\ncheck app.go : [Stderr, Stdout]\n",
+        ),
+        #("src/app.gleam", app),
+        ..app_files
+      ],
+      justin,
+      by_path,
+    )
+  let read = fn() {
+    let assert Ok(reports) = graded.run(root)
+    #(
+      effect_line(root, "app.make"),
+      effect_line(root, "app.go"),
+      list.length(list.flat_map(reports, fn(report) { report.violations })),
+    )
+  }
+  let fresh = read()
+  let assert Ok(Nil) = graded.run_infer(root)
+  let regenerated = read()
+  support.cleanup(root <> "/..")
+  #(fresh, regenerated)
+}
+
+// A root `app` holding `app_files` and reaching justin, whose source is
+// `justin`, through the local `a`, with justin version-routed or declared by
+// path.
+fn routed_tree(
+  app_files: List(#(String, String)),
+  justin: String,
+  by_path: Bool,
+) -> String {
+  let route = case by_path {
+    True -> "{ path = \"../justin\" }"
+    False -> "\">= 1.0.0 and < 2.0.0\""
+  }
+  let manifest_route = case by_path {
+    True -> "{ path = \"../justin\" }"
+    False -> "{ version = \">= 1.0.0 and < 2.0.0\" }"
+  }
+  tree_with_sources(justin_tree, [
+    #("app", [
+      #(
+        "gleam.toml",
+        "name = \"app\"\nversion = \"1.0.0\"\n[dependencies]\na = { path = \"../a\" }\njustin = "
+          <> route
+          <> "\n",
+      ),
+      #(
+        "manifest.toml",
+        "packages = [\n  { name = \"a\", version = \"1.0.0\", build_tools = [\"gleam\"], requirements = [\"justin\"], source = \"local\", path = \"../a\" },\n  { name = \"justin\", version = \"1.0.0\", build_tools = [\"gleam\"], requirements = [], source = \"local\", path = \"../justin\" },\n]\n\n[requirements]\na = { path = \"../a\" }\njustin = "
+          <> manifest_route
+          <> "\n",
+      ),
+      ..app_files
+    ]),
+    #("justin", [
+      #("src/justin.gleam", justin),
+      #("src/justin/types.gleam", "pub type Callback = fn() -> Nil\n"),
+    ]),
+  ])
+}
+
+// justin's `make` returns a function taking a flag and then a callback, which
+// runs the callback, and the root's line states it with one binder per
+// parameter: `fn(flag, f) -> [f]`. The binders stand for both parameters in
+// order, though only the second is a callback. Past an echo pipeline girard
+// skips, a producer handing back `justin.make()` publishes that clause over
+// both parameters, and both a consumer applying what it returns and a direct
+// application of `justin.make()` charge the printer passed second. Fresh and
+// over the spec `infer` regenerates, with justin version-routed or declared
+// by path, every check passes.
+pub fn a_clause_with_one_binder_per_parameter_binds_in_order_test() {
+  let app =
+    "import justin\n\n"
+    <> say_external
+    <> "\nfn id(x: a) -> a { x }\n\npub fn make(n: Int) -> fn(Bool, fn() -> Nil) -> Nil {\n  let _ = n |> echo as \"message\" |> id\n  justin.make()\n}\n\npub fn direct(n: Int) -> Nil {\n  let _ = n |> echo as \"message\" |> id\n  justin.make()(True, say)\n}\n\npub fn go() -> Nil { make(1)(True, say) }\n"
+  let spec =
+    "assume justin.make : [] where returns : fn(flag, f) -> [f]\nassume app.say : [Stdout]\ncheck app.make : [Stderr] where returns : fn(flag, f) -> [f]\ncheck app.direct : [Stderr, Stdout]\ncheck app.go : [Stderr, Stdout]\n"
+  let justin =
+    "pub fn make() -> fn(Bool, fn() -> Nil) -> Nil {\n  fn(_flag, cb) { cb() }\n}\n"
+  let reads = fn(by_path) {
+    let root =
+      routed_tree(
+        [#("app.graded", spec), #("src/app.gleam", app)],
+        justin,
+        by_path,
+      )
+    let read = fn() {
+      let assert Ok(reports) = graded.run(root)
+      #(
+        effect_line(root, "app.make"),
+        effect_line(root, "app.direct"),
+        effect_line(root, "app.go"),
+        list.length(list.flat_map(reports, fn(report) { report.violations })),
+      )
+    }
+    let fresh = read()
+    let assert Ok(Nil) = graded.run_infer(root)
+    let regenerated = read()
+    support.cleanup(root <> "/..")
+    #(fresh, regenerated)
+  }
+  let expected = #(
+    "effects app.make : [Stderr] where returns : fn(flag, f) -> [f]",
+    "effects app.direct : [Stderr, Stdout]",
+    "effects app.go : [Stderr, Stdout]",
+    0,
+  )
+  #(reads(False), reads(True))
+  |> should.equal(#(#(expected, expected), #(expected, expected)))
+}
+
+// The same call, with the cost line and the `where returns` clause written
+// on two lines: the cost line's `first` picks the same argument with and
+// without justin's signature, but the clause's own `x` picks `first:` with it
+// and `x:` without, so the reading without the signature is no evidence for
+// the clause. Fresh and over the spec `infer` regenerates, `make` has no
+// clause, `go` reads `[Unknown]` beside the printer `make` itself is handed,
+// and both checks fail.
+pub fn a_baseline_binding_a_clauses_bound_elsewhere_answers_nothing_test() {
+  let justin =
+    "pub fn make(first x: fn() -> Nil, x y: fn() -> Nil) -> fn() -> Nil {\n  let _ = y\n  x\n}\n"
+  let app =
+    "import justin\n\n"
+    <> say_external
+    <> "\n@external(erlang, \"app_ffi\", \"hide\")\n@external(javascript, \"app_ffi\", \"hide\")\npub fn hide() -> fn() -> Nil\n\npub fn make() -> fn() -> Nil {\n  justin.make(first: hide(), x: say)\n}\n\npub fn go() -> Nil {\n  make()()\n}\n"
+  let spec =
+    "assume justin.make(first: []) : []\nassume justin.make(x: [e]) where returns : [e]\nassume app.say : [Stdout]\nassume app.hide : []\ncheck app.make : [Stdout] where returns : [Stdout]\ncheck app.go : [Stdout]\n"
+  let root =
+    tree_with_sources(justin_tree, [
+      #("app", [#("app.graded", spec), #("src/app.gleam", app)]),
+      #("justin", [#("src/justin.gleam", justin)]),
+    ])
+  let read = fn() {
+    let assert Ok(reports) = graded.run(root)
+    #(
+      effect_line(root, "app.make"),
+      effect_line(root, "app.go"),
+      list.length(list.flat_map(reports, fn(report) { report.violations })),
+    )
+  }
+  let fresh = read()
+  let assert Ok(Nil) = graded.run_infer(root)
+  let regenerated = read()
+  support.cleanup(root <> "/..")
+  let expected = #(
+    "effects app.make : [Stdout]",
+    "effects app.go : [Stdout, Unknown]",
+    2,
+  )
+  #(fresh, regenerated) |> should.equal(#(expected, expected))
+}
+
+// A producer returning a newly loaded package's function, whose written type
+// names an alias of that package's: the type inferred for the call places
+// both callbacks, so the producer's clause binds the declared one, and the
+// application of what it returns charges the printer passed second. Fresh and
+// over the spec `infer` regenerates, both checks pass.
+pub fn a_producer_over_a_newly_loaded_alias_keeps_its_clause_test() {
+  let root =
+    tree_with_sources(justin_tree, [
+      #("app", [
+        #(
+          "app.graded",
+          "assume justin.make : [] where returns : fn(f, g) -> [g]\nassume app.say : [Stdout]\ncheck app.make : [] where returns : fn(f, g) -> [g]\ncheck app.go : [Stdout]\n",
+        ),
+        #(
+          "src/app.gleam",
+          "import justin\n\n"
+            <> say_external
+            <> "\nfn quiet() -> Nil { Nil }\n\npub fn make() -> fn(fn() -> Nil, fn() -> Nil) -> Nil { justin.make() }\n\npub fn go() -> Nil { make()(quiet, say) }\n",
+        ),
+      ]),
+      #("justin", [
+        #(
+          "src/justin.gleam",
+          "import justin/types as jt\n\npub fn make() -> fn(fn() -> Nil, jt.Callback) -> Nil {\n  fn(_first, second) { second() }\n}\n",
+        ),
+        #("src/justin/types.gleam", "pub type Callback = fn() -> Nil\n"),
+      ]),
+    ])
+  let read = fn() {
+    let assert Ok(reports) = graded.run(root)
+    #(
+      effect_line(root, "app.make"),
+      effect_line(root, "app.go"),
+      list.length(list.flat_map(reports, fn(report) { report.violations })),
+    )
+  }
+  let fresh = read()
+  let assert Ok(Nil) = graded.run_infer(root)
+  let regenerated = read()
+  support.cleanup(root <> "/..")
+  let expected = #(
+    "effects app.make : [] where returns : fn(f, g) -> [g]",
+    "effects app.go : [Stdout]",
+    0,
+  )
+  #(fresh, regenerated) |> should.equal(#(expected, expected))
+}
+
+// wrapper's foreign `produce` returns a function that ignores its first
+// argument and runs the function the holder passed second carries, and its
+// line says so with one binder spelled twice, `fn(f, f) -> [f]`, the second
+// standing for the holder. wrapper's `make` hands it back. Over the spec
+// `infer` writes for wrapper, a consumer passing a quiet function first and a
+// holder of the printer second fails `check app.main : []`.
+pub fn a_published_clause_keeps_a_carried_binder_apart_test() {
+  let root = "build/dt_published_carried"
+  support.write_fixture(root, [
+    #(
+      "app/gleam.toml",
+      "name = \"app\"\nversion = \"1.0.0\"\n\n[dependencies]\nwrapper = { path = \"../wrapper\" }\n",
+    ),
+    #("app/app.graded", "assume app.say : [Stdout]\ncheck app.main : []\n"),
+    #(
+      "app/src/app.gleam",
+      "import wrapper\nimport wrapper/aux\n\n"
+        <> say_external
+        <> "\nfn quiet() -> Nil { Nil }\n\npub fn main() -> Nil {\n  wrapper.make()(quiet, aux.Holder(say))\n}\n",
+    ),
+    #("wrapper/gleam.toml", "name = \"wrapper\"\nversion = \"1.0.0\"\n"),
+    #(
+      "wrapper/wrapper.graded",
+      "assume wrapper/foreign.produce : [] where returns : fn(f, f) -> [f]\n",
+    ),
+    #(
+      "wrapper/src/wrapper.gleam",
+      "import wrapper/aux.{type Holder}\nimport wrapper/foreign\n\npub fn make() -> fn(fn() -> Nil, Holder) -> Nil {\n  foreign.produce()\n}\n",
+    ),
+    #(
+      "wrapper/src/wrapper/aux.gleam",
+      "pub type Holder {\n  Holder(run: fn() -> Nil)\n}\n",
+    ),
+    #(
+      "wrapper/src/wrapper/foreign.gleam",
+      "import wrapper/aux.{type Holder}\n\n@external(erlang, \"m\", \"produce\")\n@external(javascript, \"m\", \"produce\")\npub fn produce() -> fn(fn() -> Nil, Holder) -> Nil\n",
+    ),
+  ])
+  let assert Ok(Nil) = graded.run_infer(root <> "/wrapper")
+  let assert Ok(reports) = graded.run(root <> "/app")
+  support.cleanup(root)
+  list.flat_map(reports, fn(report) { report.violations })
+  |> list.length
+  |> should.equal(1)
+}
+
+// A path dependency wrapper whose foreign `produce` and `other` each return a
+// function that ignores its first argument and runs the function the holder
+// passed second carries, as `spec` states them, and whose `make` hands back
+// `produce`'s function or the one `other` gives. A consumer passes a quiet
+// function first and a holder of the printer second: `infer`'s line for
+// `make`, written once and again over itself, `infer --check`, and the count
+// of violations of `check app.main : []`.
+fn projected_wrapper(
+  name name: String,
+  spec spec: String,
+  other other: String,
+) -> #(List(String), List(String), Result(Nil, graded.GradedError), Int) {
+  let external = fn(function) {
+    "@external(erlang, \"m\", \""
+    <> function
+    <> "\")\n@external(javascript, \"m\", \""
+    <> function
+    <> "\")\npub fn "
+    <> function
+    <> "() -> fn(fn() -> Nil, Holder) -> Nil\n"
+  }
+  wrapper_pair(
+    root: "build/dt_projected_" <> name,
+    spec:,
+    sources: [
+      #(
+        "wrapper.gleam",
+        "import wrapper/aux.{type Holder}\nimport wrapper/foreign\n\npub fn make(flag: Bool) -> fn(fn() -> Nil, Holder) -> Nil {\n  case flag {\n    True -> foreign.produce()\n    False -> "
+          <> other
+          <> "\n  }\n}\n",
+      ),
+      #(
+        "wrapper/aux.gleam",
+        "pub type Holder {\n  Holder(run: fn() -> Nil)\n}\n",
+      ),
+      #(
+        "wrapper/foreign.gleam",
+        "import wrapper/aux.{type Holder}\n\n"
+          <> external("produce")
+          <> "\n"
+          <> external("other"),
+      ),
+    ],
+    main: "wrapper.make(True)(quiet, aux.Holder(say))",
+    budget: "[]",
+  )
+}
+
+// A path dependency wrapper with `spec` and its modules' `sources`, and a
+// consumer whose `main` runs `main`, `quiet` and the printer `say` in scope:
+// `infer`'s line for wrapper's `make`, written once and again over itself,
+// `infer --check`, and the count of violations of `check app.main` against
+// `budget`.
+fn wrapper_pair(
+  root root: String,
+  spec spec: String,
+  sources sources: List(#(String, String)),
+  main main: String,
+  budget budget: String,
+) -> #(List(String), List(String), Result(Nil, graded.GradedError), Int) {
+  support.write_fixture(root, [
+    #(
+      "app/gleam.toml",
+      "name = \"app\"\nversion = \"1.0.0\"\n\n[dependencies]\nwrapper = { path = \"../wrapper\" }\n",
+    ),
+    #(
+      "app/app.graded",
+      "assume app.say : [Stdout]\ncheck app.main : " <> budget <> "\n",
+    ),
+    #(
+      "app/src/app.gleam",
+      "import wrapper\nimport wrapper/aux\n\n"
+        <> say_external
+        <> "\nfn quiet() -> Nil { Nil }\n\npub fn main() -> Nil {\n  "
+        <> main
+        <> "\n}\n",
+    ),
+    #("wrapper/gleam.toml", "name = \"wrapper\"\nversion = \"1.0.0\"\n"),
+    #("wrapper/wrapper.graded", spec),
+    ..list.map(sources, fn(source) { #("wrapper/src/" <> source.0, source.1) })
+  ])
+  let published = fn() {
+    let assert Ok(Nil) = graded.run_infer(root <> "/wrapper")
+    let assert Ok(written) = simplifile.read(root <> "/wrapper/wrapper.graded")
+    string.split(written, "\n")
+    |> list.filter(string.starts_with(_, "effects wrapper.make "))
+  }
+  let fresh = published()
+  let regenerated = published()
+  let current = graded.run_infer_check(root <> "/wrapper")
+  let assert Ok(reports) = graded.run(root <> "/app")
+  support.cleanup(root)
+  #(
+    fresh,
+    regenerated,
+    current,
+    list.length(list.flat_map(reports, fn(report) { report.violations })),
+  )
+}
+
+// wrapper's lines spell the repeated binder as a discard,
+// `fn(_h, _h) -> [_h]` and `fn(_x, _x) -> [_x]`. wrapper publishes the
+// choice over both parameters, its clause charging the second alone and
+// spelling the first apart from it, stable over its own spec, and
+// `check app.main : []` fails.
+pub fn a_projected_discard_takes_no_other_parameters_effect_test() {
+  let clause = [
+    "effects wrapper.make : [] where returns : fn(_h, _h0) -> [_h0]",
+  ]
+  projected_wrapper(
+    name: "discard",
+    spec: "assume wrapper/foreign.produce : [] where returns : fn(_h, _h) -> [_h]\nassume wrapper/foreign.other : [] where returns : fn(_x, _x) -> [_x]\n",
+    other: "foreign.other()",
+  )
+  |> should.equal(#(clause, clause, Ok(Nil), 1))
+}
+
+// The same lines with ordinary names, `fn(f, f) -> [f]` and `fn(g, g) -> [g]`:
+// wrapper publishes the choice over both parameters, its clause charging the
+// second alone, and `check app.main : []` fails.
+pub fn a_projected_binder_takes_no_other_parameters_effect_test() {
+  let clause = ["effects wrapper.make : [] where returns : fn(f, f0) -> [f0]"]
+  projected_wrapper(
+    name: "named",
+    spec: "assume wrapper/foreign.produce : [] where returns : fn(f, f) -> [f]\nassume wrapper/foreign.other : [] where returns : fn(g, g) -> [g]\n",
+    other: "foreign.other()",
+  )
+  |> should.equal(#(clause, clause, Ok(Nil), 1))
+}
+
+// `make` hands back `produce`'s function, its line `fn(f, f) -> [f]`, or a
+// closure that runs neither argument: `make`'s clause, over the first
+// parameter, reads the second's `f` as `[Unknown]`, and
+// `check app.main : []` fails.
+pub fn a_projected_binder_beside_a_closure_takes_no_other_parameters_effect_test() {
+  let clause = ["effects wrapper.make : [] where returns : fn(f0) -> [Unknown]"]
+  projected_wrapper(
+    name: "mixed",
+    spec: "assume wrapper/foreign.produce : [] where returns : fn(f, f) -> [f]\n",
+    other: "fn(_first, _holder) { Nil }",
+  )
+  |> should.equal(#(clause, clause, Ok(Nil), 1))
+}
+
+// A path dependency wrapper whose `make` runs `pipeline`, then hands back,
+// by its second argument, one of four more foreign producers than a choice
+// keeps apart, or a closure that runs neither argument. Every producer's
+// function takes a quiet function first and a `carried` holding a function
+// second. Each but the last ignores its first argument and runs the held
+// function, its line `fn(ignored<n>, f0) -> [f0]`. The last's, its first
+// parameter written `last`, runs neither, its line `fn(f, _unused) -> []`.
+// A consumer passes a quiet function first and `argument`, holding the
+// printer, second.
+fn joined_wrapper(
+  name name: String,
+  carried carried: String,
+  last last: String,
+  pipeline pipeline: String,
+  argument argument: String,
+  budget budget: String,
+) -> #(List(String), List(String), Result(Nil, graded.GradedError), Int) {
+  let count = latent.join_bound + 4
+  let producers =
+    int.range(from: count - 1, to: -1, with: [], run: list.prepend)
+  let external = fn(n) {
+    let first = case n == count - 1 {
+      True -> last
+      False -> "fn() -> Nil"
+    }
+    let function = "p" <> int.to_string(n)
+    "@external(erlang, \"m\", \""
+    <> function
+    <> "\")\n@external(javascript, \"m\", \""
+    <> function
+    <> "\")\npub fn "
+    <> function
+    <> "() -> fn("
+    <> first
+    <> ", "
+    <> carried
+    <> ") -> Nil\n"
+  }
+  let line = fn(n) {
+    let returns = case n == count - 1 {
+      True -> "fn(f, _unused) -> []"
+      False -> "fn(ignored" <> int.to_string(n) <> ", f0) -> [f0]"
+    }
+    "assume wrapper/foreign.p"
+    <> int.to_string(n)
+    <> " : [] where returns : "
+    <> returns
+    <> "\n"
+  }
+  let arm = fn(n) {
+    case n == count - 1 {
+      True -> "        _ -> foreign.p" <> int.to_string(n) <> "()\n"
+      False ->
+        "        "
+        <> int.to_string(n)
+        <> " -> foreign.p"
+        <> int.to_string(n)
+        <> "()\n"
+    }
+  }
+  wrapper_pair(
+    root: "build/dt_joined_" <> name,
+    spec: string.concat(list.map(producers, line)),
+    sources: [
+      #(
+        "wrapper.gleam",
+        "import wrapper/aux\nimport wrapper/foreign\n\nfn id(x: a) -> a { x }\n\npub fn make(flag: Bool, choice: Int) -> fn(fn() -> Nil, "
+          <> carried
+          <> ") -> Nil {\n"
+          <> pipeline
+          <> "  case flag {\n    True ->\n      case choice {\n"
+          <> string.concat(list.map(producers, arm))
+          <> "      }\n    False -> fn(quiet_fn, _holder) {\n      let _ = quiet_fn\n      Nil\n    }\n  }\n}\n",
+      ),
+      #(
+        "wrapper/aux.gleam",
+        "pub type Holder {\n  Holder(run: fn() -> Nil)\n}\n\npub type Callback =\n  fn() -> Nil\n",
+      ),
+      #(
+        "wrapper/foreign.gleam",
+        "import wrapper/aux\n\n"
+          <> string.join(list.map(producers, external), "\n"),
+      ),
+    ],
+    main: "wrapper.make(True, 0)(quiet, " <> argument <> ")",
+    budget:,
+  )
+}
+
+// The held function is in a tuple, the last producer writes its first
+// parameter through `aux`'s alias, and `make` runs an echo pipeline girard
+// skips. wrapper publishes the closure's first parameter alone, its clause
+// reading the held function's effect as `[Unknown]`, not as the first
+// parameter's, stable over its own spec, and `check app.main : [Stderr]`
+// fails.
+pub fn a_joined_choice_charges_a_kept_parameter_nothing_held_in_a_tuple_test() {
+  let clause = [
+    "effects wrapper.make : [Stderr] where returns : fn(quiet_fn) -> [Unknown]",
+  ]
+  joined_wrapper(
+    name: "tuple",
+    carried: "#(fn() -> Nil, Int)",
+    last: "aux.Callback",
+    pipeline: "  let _ = 1 |> echo as \"wrapper\" |> id\n",
+    argument: "#(say, 0)",
+    budget: "[Stderr]",
+  )
+  |> should.equal(#(clause, clause, Ok(Nil), 1))
+}
+
+// The held function is in wrapper's `Holder`, and every producer writes its
+// first parameter out. wrapper publishes the closure's first parameter
+// alone, its clause reading the held function's effect as `[Unknown]`, not as
+// the first parameter's, stable over its own spec, and `check app.main : []`
+// fails.
+pub fn a_joined_choice_charges_a_kept_parameter_nothing_held_in_a_holder_test() {
+  let clause = [
+    "effects wrapper.make : [] where returns : fn(quiet_fn) -> [Unknown]",
+  ]
+  joined_wrapper(
+    name: "holder",
+    carried: "aux.Holder",
+    last: "fn() -> Nil",
+    pipeline: "",
+    argument: "aux.Holder(say)",
+    budget: "[]",
+  )
+  |> should.equal(#(clause, clause, Ok(Nil), 1))
+}
+
+// A path dependency wrapper whose `produce` returns a function taking a flag
+// and then a callback, which runs the callback, handed back by `make`, whose
+// return type writes the callback as an alias of wrapper's `aux` module, by
+// `make_control`, which writes it out, and by `inferred`, which writes no
+// return type. A consumer applies each one's function, `make`'s as `call`
+// gives it, to a flag and the printer, past an echo pipeline girard skips
+// (`main`, `control`, `unwritten`) or not (`typed`, checked against
+// `typed`): `infer`'s spec for wrapper, written once and again over itself,
+// and the answers read over it.
+fn published_wrapper(
+  name name: String,
+  make make: String,
+  call call: String,
+  foreign foreign: String,
+  spec spec: String,
+  typed typed: String,
+) -> #(
+  List(String),
+  List(String),
+  Result(Nil, graded.GradedError),
+  List(String),
+) {
+  let root = "build/dt_published_" <> name
+  support.write_fixture(root, [
+    #(
+      "app/gleam.toml",
+      "name = \"app\"\nversion = \"1.0.0\"\n\n[dependencies]\nwrapper = { path = \"../wrapper\" }\n",
+    ),
+    #(
+      "app/app.graded",
+      "assume app.say : [Stdout]\ncheck app.main : [Stderr, Stdout]\ncheck app.typed : "
+        <> typed
+        <> "\ncheck app.unwritten : [Stderr, Stdout]\n",
+    ),
+    #(
+      "app/src/app.gleam",
+      "import wrapper\n\n"
+        <> say_external
+        <> "\nfn id(x: a) -> a { x }\n\npub fn main() -> Nil {\n  let _ = 1 |> echo as \"msg\" |> id\n  "
+        <> call
+        <> "(True, say)\n}\n\npub fn typed() -> Nil { "
+        <> call
+        <> "(True, say) }\n\npub fn control() -> Nil {\n  let _ = 1 |> echo as \"msg\" |> id\n  wrapper.make_control()(True, say)\n}\n\npub fn unwritten() -> Nil {\n  let _ = 1 |> echo as \"msg\" |> id\n  wrapper.inferred()(True, say)\n}\n",
+    ),
+    #("wrapper/gleam.toml", "name = \"wrapper\"\nversion = \"1.0.0\"\n"),
+    #("wrapper/wrapper.graded", spec),
+    #(
+      "wrapper/src/wrapper.gleam",
+      "import wrapper/aux\nimport wrapper/foreign\n\n"
+        <> make
+        <> "\n\npub fn make_control() -> fn(Bool, fn() -> Nil) -> Nil {\n  foreign.produce()\n}\n\npub fn inferred() {\n  foreign.produce()\n}\n",
+    ),
+    #("wrapper/src/wrapper/aux.gleam", "pub type Callback = fn() -> Nil\n"),
+    #("wrapper/src/wrapper/foreign.gleam", foreign),
+  ])
+  let published = fn() {
+    let assert Ok(Nil) = graded.run_infer(root <> "/wrapper")
+    let assert Ok(written) = simplifile.read(root <> "/wrapper/wrapper.graded")
+    string.split(written, "\n")
+    |> list.filter(string.starts_with(_, "effects wrapper."))
+  }
+  let fresh = published()
+  let regenerated = published()
+  let current = graded.run_infer_check(root <> "/wrapper")
+  let assert Ok(lines) = graded.inferred_lines(root <> "/app")
+  let assert Ok(reports) = graded.run(root <> "/app")
+  support.cleanup(root)
+  #(
+    fresh,
+    regenerated,
+    current,
+    list.filter(lines, fn(line) {
+      list.any(["main", "typed", "control", "unwritten"], fn(function) {
+        string.starts_with(line, "effects app." <> function <> " ")
+      })
+    })
+      |> list.append([
+        "violations "
+        <> string.inspect(
+          list.length(list.flat_map(reports, fn(report) { report.violations })),
+        ),
+      ]),
+  )
+}
+
+// wrapper's `produce` is foreign, its line stating it with one binder per
+// parameter: `fn(flag, f) -> [f]`. wrapper publishes that clause over both
+// parameters from `make`, `make_control` and `inferred` alike, stable over
+// its own spec, and the consumer charges the printer at every application,
+// passing each check. A `produce` written in Gleam, `fn(_flag, run) { run() }`,
+// publishes its callback's clause from `make` as from `make_control`, its
+// alias read where `aux` defines it, and the typed application charges the
+// printer.
+pub fn a_clause_with_one_binder_per_parameter_is_published_over_each_test() {
+  let plain_make =
+    "pub fn make() -> fn(Bool, aux.Callback) -> Nil {\n  foreign.produce()\n}"
+  let foreign =
+    "@external(erlang, \"m\", \"produce\")\n@external(javascript, \"m\", \"produce\")\npub fn produce() -> fn(Bool, fn() -> Nil) -> Nil\n"
+  let clause = "effects wrapper.make : [] where returns : fn(flag, f) -> [f]"
+  let written = [
+    "effects wrapper.inferred : [] where returns : fn(flag, f) -> [f]",
+    "effects wrapper.make_control : [] where returns : fn(flag, f) -> [f]",
+    clause,
+  ]
+  published_wrapper(
+    name: "assumed",
+    make: plain_make,
+    call: "wrapper.make()",
+    foreign:,
+    spec: "assume wrapper/foreign.produce : [] where returns : fn(flag, f) -> [f]\n",
+    typed: "[Stdout]",
+  )
+  |> should.equal(
+    #(written, written, Ok(Nil), [
+      "effects app.control : [Stderr, Stdout]",
+      "effects app.main : [Stderr, Stdout]",
+      "effects app.typed : [Stdout]",
+      "effects app.unwritten : [Stderr, Stdout]",
+      "violations 0",
+    ]),
+  )
+  let gleam_body =
+    "pub fn produce() -> fn(Bool, fn() -> Nil) -> Nil {\n  fn(_flag, run) { run() }\n}\n"
+  let #(fresh, _, _, consumer) =
+    published_wrapper(
+      name: "gleam",
+      make: plain_make,
+      call: "wrapper.make()",
+      foreign: gleam_body,
+      spec: "",
+      typed: "[Stdout]",
+    )
+  #(
+    list.contains(
+      fresh,
+      "effects wrapper.make : [] where returns : fn(run) -> [run]",
+    ),
+    list.contains(consumer, "effects app.typed : [Stdout]"),
+  )
+  |> should.equal(#(True, True))
+}
+
+// wrapper's foreign `produce` and `other` are stated with one binder per
+// parameter each, `fn(flag, f) -> [f]` and `fn(other_flag, run) -> [run]`,
+// and its `make` hands back one or the other. wrapper publishes that choice
+// over both parameters, stable over its own spec, and the consumer charges
+// the printer at every application, passing each check.
+pub fn a_choice_of_full_clauses_is_published_over_each_parameter_test() {
+  let external = fn(function) {
+    "@external(erlang, \"m\", \""
+    <> function
+    <> "\")\n@external(javascript, \"m\", \""
+    <> function
+    <> "\")\npub fn "
+    <> function
+    <> "() -> fn(Bool, fn() -> Nil) -> Nil\n"
+  }
+  let written = [
+    "effects wrapper.inferred : [] where returns : fn(flag, f) -> [f]",
+    "effects wrapper.make_control : [] where returns : fn(flag, f) -> [f]",
+    "effects wrapper.make : [] where returns : fn(flag, f) -> [f]",
+  ]
+  published_wrapper(
+    name: "choice",
+    make: "pub fn make(flag: Bool) -> fn(Bool, aux.Callback) -> Nil {\n  case flag {\n    True -> foreign.produce()\n    False -> foreign.other()\n  }\n}",
+    call: "wrapper.make(True)",
+    foreign: external("produce") <> "\n" <> external("other"),
+    spec: "assume wrapper/foreign.produce : [] where returns : fn(flag, f) -> [f]\nassume wrapper/foreign.other : [] where returns : fn(other_flag, run) -> [run]\n",
+    typed: "[Stdout]",
+  )
+  |> should.equal(
+    #(written, written, Ok(Nil), [
+      "effects app.control : [Stderr, Stdout]",
+      "effects app.main : [Stderr, Stdout]",
+      "effects app.typed : [Stdout]",
+      "effects app.unwritten : [Stderr, Stdout]",
+      "violations 0",
+    ]),
+  )
+}
+
+// wrapper's foreign `produce` writes its returned callback through `aux`'s
+// alias, `fn(Bool, aux.Callback) -> Nil`, which leaves where it sits
+// undecided, and its line states it with one binder per parameter,
+// `fn(flag, f) -> [f]`. wrapper's `make` hands it back past an echo pipeline
+// girard skips. wrapper publishes that clause over both parameters, stable
+// over its own spec, and the consumer charges the printer at every
+// application, passing each check.
+pub fn an_undecided_full_clause_is_published_over_each_parameter_test() {
+  let written = [
+    "effects wrapper.inferred : [] where returns : fn(flag, f) -> [f]",
+    "effects wrapper.make_control : [] where returns : fn(flag, f) -> [f]",
+    "effects wrapper.make : [Stderr] where returns : fn(flag, f) -> [f]",
+  ]
+  published_wrapper(
+    name: "undecided",
+    make: "fn id(x: a) -> a { x }\n\npub fn make() -> fn(Bool, aux.Callback) -> Nil {\n  let _ = 1 |> echo as \"producer\" |> id\n  foreign.produce()\n}",
+    call: "wrapper.make()",
+    foreign: "import wrapper/aux\n\n@external(erlang, \"m\", \"produce\")\n@external(javascript, \"m\", \"produce\")\npub fn produce() -> fn(Bool, aux.Callback) -> Nil\n",
+    spec: "assume wrapper/foreign.produce : [] where returns : fn(flag, f) -> [f]\n",
+    typed: "[Stderr, Stdout]",
+  )
+  |> should.equal(
+    #(written, written, Ok(Nil), [
+      "effects app.control : [Stderr, Stdout]",
+      "effects app.main : [Stderr, Stdout]",
+      "effects app.typed : [Stderr, Stdout]",
+      "effects app.unwritten : [Stderr, Stdout]",
+      "violations 0",
+    ]),
+  )
+}
+
+// justin's `make` binds the line's `x` to its first parameter, which the call
+// passes as `first:`; the call's `x:` label goes to `y`. A reading without
+// justin's signature binds `x` to the argument labelled `x:`, another
+// parameter, so it is no evidence. Fresh and over the spec `infer` regenerates,
+// `make` has no clause, `go` reads `[Unknown]`, and both checks fail, whether
+// `hide` hands back the printing `say` or a function printing elsewhere.
+pub fn a_baseline_binding_another_parameter_answers_nothing_test() {
+  let justin =
+    "pub fn make(first x: fn() -> Nil, x y: fn() -> Nil) -> fn() -> Nil {\n  let _ = y\n  x\n}\n"
+  let app =
+    "import justin\n\n"
+    <> say_external
+    <> "\n@external(erlang, \"app_ffi\", \"hide\")\n@external(javascript, \"app_ffi\", \"hide\")\npub fn hide() -> fn() -> Nil\n\npub fn make() -> fn() -> Nil {\n  justin.make(first: hide(), x: say)\n}\n\npub fn go() -> Nil {\n  make()()\n}\n"
+  let spec =
+    "assume justin.make(x: [e], y: []) : [] where returns : [e]\nassume app.say : [Stdout]\nassume app.hide : []\ncheck app.make : [] where returns : [Stdout]\ncheck app.go : [Stdout]\n"
+  let expected = #("effects app.make : []", "effects app.go : [Unknown]", 2)
+  [
+    "hide() -> fun m:say/0.\n",
+    "hide() -> fun() -> io:format(standard_error, \"stderr~n\", []), nil end.\n",
+  ]
+  |> list.each(fn(hide) {
+    let root =
+      tree_with_sources(justin_tree, [
+        #("app", [
+          #("app.graded", spec),
+          #("src/app.gleam", app),
+          #(
+            "src/app_ffi.erl",
+            "-module(app_ffi).\n-export([hide/0]).\n" <> hide,
+          ),
+        ]),
+        #("justin", [#("src/justin.gleam", justin)]),
+      ])
+    let read = fn() {
+      let assert Ok(reports) = graded.run(root)
+      #(
+        effect_line(root, "app.make"),
+        effect_line(root, "app.go"),
+        list.length(list.flat_map(reports, fn(report) { report.violations })),
+      )
+    }
+    let fresh = read()
+    let assert Ok(Nil) = graded.run_infer(root)
+    let regenerated = read()
+    support.cleanup(root <> "/..")
+    #(fresh, regenerated) |> should.equal(#(expected, expected))
+  })
 }

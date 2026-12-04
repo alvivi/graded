@@ -522,6 +522,19 @@ pub type UnknownReason {
   // substitution then bound to `[Unknown]` — an argument this call site passed
   // that nothing resolves.
   UntraceableArgument
+  // A call into a function whose summary did not settle within the rounds,
+  // the terms or the work it is allowed, and so reads `[Unknown]`.
+  WidenedSummary(why: Widening)
+}
+
+// Why a summary widened to `[Unknown]`.
+pub type Widening {
+  // Its recursive component did not settle within the round bound.
+  RoundsExhausted
+  // Its computation spent the work its top-level summary is allowed.
+  WorkExhausted
+  // Its recursive component's head grew past the term bound.
+  TermsExhausted
 }
 
 // Where a resolved effect came from: which source wrote the winning
@@ -1151,6 +1164,9 @@ pub type DirectOperatorCall {
     callee: QualifiedName,
     producer_args: List(CallArgument),
     span: Span,
+    // The expression the call applies: the producer's call, the variable it
+    // was bound to, or the `case` it is an option of.
+    function: Span,
   )
 }
 
@@ -1262,11 +1278,13 @@ pub type ConstructorIdentity {
 }
 
 // Which step of the gate that derives a producer's returned operator failed.
-// Only `ReturnIsNotAFunction` proves the author wrong; the other two say the
+// Only `ReturnIsNotAFunction` proves the author wrong; the other says the
 // operator could not be derived, which is an analysis limit.
 pub type ReturnedOperatorReason {
-  NoReturnAnnotation
+  // The function's return type is proven not to be a function.
   ReturnIsNotAFunction
+  // What it returns does not resolve to a function graded can follow, or its
+  // return type is neither written nor inferred.
   UnresolvedReturnTail
 }
 
@@ -1556,6 +1574,9 @@ pub type UndecidedReason {
   // payload names what was resolved, so a reader sees which of the two the span
   // landed on.
   ResolutionMismatch(resolved: String)
+  // Two readings of the module that build the enclosing definition resolve the
+  // site differently; the payload names the target of the one read second.
+  ReadOtherwiseOn(target: String)
 }
 
 // What graded finally made of the call — the extractor's verdict, with the

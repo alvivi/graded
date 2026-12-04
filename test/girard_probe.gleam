@@ -461,6 +461,7 @@ fn undecided_label(reason: types.UndecidedReason) -> String {
     types.ReceiverNotNominal -> "receiver-not-nominal"
     types.ResolutionMismatch(resolved:) ->
       "resolution-mismatch(" <> resolved <> ")"
+    types.ReadOtherwiseOn(target:) -> "read-otherwise-on(" <> target <> ")"
   }
 }
 

@@ -281,39 +281,44 @@ pub fn get_logger() -> fn(String) -> Nil {
 or declare the producer's effect with an `assume` line if it
 lives behind a record field.
 
-## 4. A higher-order argument to an immediately-applied returned function
+## 4. A higher-order argument to an immediately-applied returned closure
 
 When a function returned by a producer is applied straight away
-(`producer()(arg)`), graded resolves the producer's returned operator but does
-not track that operator's *parameter* types. If `arg` is itself higher-order — a
-closure that takes and applies its own function parameter — graded can't tell how
-to lift it and falls back to `[Unknown]`. A plain value or a first-order closure
-argument resolves precisely.
+(`producer()(arg)`), graded reads what the returned function does with `arg`.
+A returned *closure*, though, carries no callback shapes for its own
+parameters: those are stated only by the producer's return type, which graded
+does not read them from. If `arg` is itself higher-order — a closure that takes
+and applies its own function parameter — what it does through that parameter
+reads `[Unknown]`. A plain value, a first-order closure argument, and any
+argument to a returned *named* function resolve precisely.
 
 ```gleam
 import gleam/io
 
 fn make() -> fn(fn(fn() -> Nil) -> Nil) -> Nil {
-  fn(action) { action(io.println) }
+  fn(action) { action(fn() { io.println("hi") }) }
 }
 
 pub fn caller() -> Nil {
-  make()(fn(cb) { cb() })   // [Unknown] — `make()`'s parameter type isn't tracked
+  make()(fn(cb) { cb() })   // [Stdout, Unknown] — what `cb` runs isn't traced
 }
 ```
 
-**How to avoid it** — make the operator a *named* function and call it directly,
-instead of returning it and applying the result. graded has the named function's
-signature, so it lifts the higher-order argument over exactly the right
-parameters:
+**How to avoid it** — hand back a *named* function instead of a closure, or
+call it directly. graded has the named function's signature, so it lifts the
+higher-order argument over exactly the right parameters:
 
 ```gleam
 fn apply_action(action: fn(fn() -> Nil) -> Nil) -> Nil {
-  action(io.println)
+  action(fn() { io.println("hi") })
+}
+
+fn make() -> fn(fn(fn() -> Nil) -> Nil) -> Nil {
+  apply_action
 }
 
 pub fn caller() -> Nil {
-  apply_action(fn(cb) { cb() })   // resolves — `apply_action`'s signature is known
+  make()(fn(cb) { cb() })   // [Stdout] — `apply_action`'s signature is known
 }
 ```
 
@@ -516,6 +521,7 @@ than guessing, and `graded check` and `graded why` name the reason:
 | not a call target | The access resolved to a module constant, a constructor or a local binding — none of which the knowledge base has an entry for. |
 | receiver type is not nominal | A field on a type with no nominal identity, which nothing can be keyed by. |
 | resolved to `X`, which is not this site's target | A target was proved, but under another module, another function or another label than the site names. Expected at no site; one is worth reporting. |
+| read otherwise on `<target>` | The inference read the module once per target, and the named target's reading of a definition both build resolves the access differently, or declines the definition, where another target's reading proves it. The access is decided only where every target that builds the definition reads it alike. |
 
 ```gleam
 import gleam/io
@@ -662,13 +668,16 @@ field with an `assume` line, which is the trusted form for a field graded cannot
 follow.
 
 **A `where returns` clause whose operator cannot be derived.** The clause is
-verified against the operator the function's body hands back. Deriving one needs
-a return type annotation and a returned value that resolves to a function; a
-function missing either leaves the assertion undecided.
+verified against the operator the function's body hands back, over the callback
+positions of the function it returns: read from the written return type, else
+from the type girard inferred on every target that builds the function. A
+function whose return type is neither written nor inferred as a function, or
+whose returned value does not resolve to one graded can follow, leaves the
+assertion undecided.
 
 ```gleam
-pub fn wrap(f) {                // no return type annotation
-  fn() { f() }
+pub fn pick(x) {                // returns a type variable: no function type
+  x
 }
 ```
 
@@ -680,8 +689,8 @@ channel unions effect sets, so the clause has to contain the declaration and the
 fallback's own returned operator separately — either half missing leaves it
 unproved.
 
-**How to avoid these** — annotate the producer's return type, or declare what a
-foreign producer returns with `assume <name> where returns : <operator>`.
+**How to avoid these** — give the producer a function return type, or declare
+what a foreign producer returns with `assume <name> where returns : <operator>`.
 
 ## 9. A callback typed through another module's alias
 

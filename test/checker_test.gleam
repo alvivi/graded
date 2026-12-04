@@ -4238,7 +4238,8 @@ pub fn caller() -> Nil {
 
 pub fn second_order_returned_function_cross_module_test() {
   // A cross-module producer whose returned operator is in the knowledge base
-  // (as the topological pass would have folded it).
+  // (as the topological pass would have folded it), and whose written return
+  // type places the operator's binder at the returned function's callback.
   let source =
     "
 import gleam/io
@@ -4249,6 +4250,9 @@ pub fn run(action: fn(fn(String) -> Nil) -> Nil) -> Nil {
 pub fn caller() -> Nil {
   let h = dep.pick()
   run(h)
+}
+pub fn wide() -> Nil {
+  dep.pick()(1, io.println)
 }
 "
   let assert Ok(module) = glance.module(source)
@@ -4271,7 +4275,9 @@ pub fn caller() -> Nil {
       ]),
       types.ProjectInferred,
     )
-  let registry = with_dependencies(signatures.from_glance_module("app", module))
+  let registry =
+    with_dependencies(signatures.from_glance_module("app", module))
+    |> signatures.merge(pick_signature())
   let pass =
     EffectAnnotation(
       Check,
@@ -4310,6 +4316,43 @@ pub fn caller() -> Nil {
       types.all_targets(),
     )
   { fail_violations != [] } |> should.be_true()
+  // Without `pick`'s return type nothing places the binder, so it binds the
+  // one argument `run` applies it to, in order. Applied to two arguments, one
+  // more than its binders, it is unresolved, and the printer it is handed is
+  // charged as escaping.
+  let wide =
+    EffectAnnotation(
+      Check,
+      "wide",
+      [],
+      effect_term.from_effect_set(Specific(set.from_list(["Stdout"]))),
+      returns: None,
+    )
+  let #(unplaced, _findings, _) =
+    checker.check(
+      module,
+      "",
+      [pass, wide],
+      kb,
+      with_dependencies(signatures.from_glance_module("app", module)),
+      girard_reading(module),
+      types.all_targets(),
+    )
+  list.map(unplaced, fn(violation) {
+    #(violation.function, violation.explanation.actual)
+  })
+  |> should.equal([
+    #("wide", types.Specific(set.from_list(["Stdout", "Unknown"]))),
+  ])
+}
+
+// `dep.pick`'s signature: it returns a function taking one callback.
+fn pick_signature() -> signatures.SignatureRegistry {
+  let assert Ok(dep) =
+    glance.module(
+      "pub fn pick() -> fn(fn(String) -> Nil) -> Nil {\n  fn(cb) { cb(\"x\") }\n}\n",
+    )
+  signatures.from_glance_module("dep", dep)
 }
 
 pub fn second_order_returned_function_from_spec_test() {
@@ -4348,7 +4391,9 @@ pub fn caller() -> Nil {
       effects.load_spec_returns_from_file(spec),
       types.CommittedSpec,
     )
-  let registry = with_dependencies(signatures.from_glance_module("app", module))
+  let registry =
+    with_dependencies(signatures.from_glance_module("app", module))
+    |> signatures.merge(pick_signature())
   let pass =
     EffectAnnotation(
       Check,
@@ -4679,45 +4724,6 @@ fn second_order_violations(
   violations
 }
 
-// Collapse classification
-//
-// Functions are classified as collapsible from syntax alone, independent of
-// girard, so memoization stays deterministic.
-
-// A parameter typed through a module-local function alias (`h: Handler` where
-// `type Handler = fn(...)`) must be recognised as function-typed from the
-// syntax alone, so the function is never *collapsed* during memoization. The
-// type annotator can decline a function under load; relying on it here would
-// let an effect-polymorphic function be collapsed (turning its `h(x)` call into
-// `[Unknown]`) only sometimes — a nondeterministic result. Passing an empty
-// girard map simulates the annotator being unavailable.
-pub fn alias_fn_param_is_excluded_from_collapse_test() {
-  let source =
-    "pub type Handler =
-  fn(String) -> Nil
-
-pub fn apply(h: Handler, x: String) -> Nil {
-  h(x)
-}
-
-pub fn plain(x: String) -> String {
-  x
-}
-"
-  let assert Ok(module) = glance.module(source)
-  let context = extract.build_import_context(module)
-  let cache = checker.build_scc_ids(module, context, dict.new())
-
-  // `apply` takes an alias-typed function parameter — excluded from collapse
-  // even with no girard input.
-  let assert Ok(apply_scc) = dict.get(cache.scc_id, "apply")
-  set.contains(cache.collapsible, apply_scc) |> should.be_false()
-
-  // `plain` is genuinely first-order — still collapsible.
-  let assert Ok(plain_scc) = dict.get(cache.scc_id, "plain")
-  set.contains(cache.collapsible, plain_scc) |> should.be_true()
-}
-
 // Recursion classification
 //
 // The components that need a fixed point are recorded on the cache the SCC
@@ -4744,7 +4750,17 @@ pub fn plain(n: Int) -> Int {
 "
   let assert Ok(module) = glance.module(source)
   let context = extract.build_import_context(module)
-  let cache = checker.build_scc_ids(module, context, dict.new())
+  let cache =
+    checker.build_scc_ids(
+      module,
+      context,
+      dict.new(),
+      checker.PipeEvidence(
+        reading: typeinfo.no_reading(),
+        registry: signatures.empty(),
+        function_map: dict.new(),
+      ),
+    )
 
   // A two-member cycle.
   let assert Ok(ping_scc) = dict.get(cache.scc_id, "ping")
@@ -5696,18 +5712,6 @@ pub fn format_finding_uncalled_factory_test() {
   )
 }
 
-pub fn format_finding_missing_return_annotation_test() {
-  types.UnprovedCheck(
-    subject: "app.traced",
-    cause: types.UnderivableReturnedOperator(reason: types.NoReturnAnnotation),
-    site: option.None,
-  )
-  |> checker.format_finding("src/app.gleam", _)
-  |> should.equal(
-    "src/app.gleam: could not prove check app.traced — the function carries no return type annotation, so the operator it hands back cannot be derived from source",
-  )
-}
-
 pub fn format_finding_unresolved_return_tail_test() {
   types.UnprovedCheck(
     subject: "app.traced",
@@ -5716,7 +5720,7 @@ pub fn format_finding_unresolved_return_tail_test() {
   )
   |> checker.format_finding("src/app.gleam", _)
   |> should.equal(
-    "src/app.gleam: could not prove check app.traced — the value it returns does not resolve to a function graded can follow",
+    "src/app.gleam: could not prove check app.traced — the value it returns does not resolve to a function graded can follow, or its return type is neither written nor inferred",
   )
 }
 
@@ -7404,7 +7408,7 @@ fn split_shadowed(
   checker.split_shadowed_field_calls(
     extracted.field,
     reading_of(extracted.field),
-    function,
+    definition,
   )
 }
 
@@ -7979,7 +7983,7 @@ fn classified_against(
   let function = definition.definition
   let extracted = extract.extract_function_calls(function, context)
   checker.classify_definition(
-    function,
+    definition,
     "m",
     context,
     resolved_accesses(resolution)(extracted.field),
@@ -8403,4 +8407,144 @@ fn with_dependencies(
   registry: signatures.SignatureRegistry,
 ) -> signatures.SignatureRegistry {
   signatures.merge(support.dependency_registry(), registry)
+}
+
+// A newly loaded package's factory reads `other.make(..)` as a construction,
+// which hands back no function, while the reading without it is a call through
+// `make`'s returned operator. The active clause is unresolved and the
+// baseline's resolves, so the baseline's is the one published.
+pub fn a_clause_only_the_baseline_resolves_is_adopted_test() {
+  let assert Ok(module) =
+    glance.module(
+      "import other\n\npub fn get() -> fn() -> Nil {\n  other.make(other.say)\n}\n",
+    )
+  let factory =
+    types.FactorySignature(
+      fields: dict.from_list([#("run", 0)]),
+      param_labels: dict.new(),
+      constructor: types.BuiltConstructor("other", "Runner"),
+      coverage: types.WholeValue,
+      on: dict.new(),
+    )
+  let returned = fn(baseline) {
+    let knowledge_base =
+      support.knowledge_base()
+      |> effects.with_fresh_returned_operators(
+        dict.from_list([
+          #(
+            QualifiedName("other", "make"),
+            types.TLabels(set.from_list(["Stdout"])),
+          ),
+        ]),
+        types.DependencySpec("other"),
+      )
+    let knowledge_base = case baseline {
+      True ->
+        effects.with_structural_baseline(
+          knowledge_base,
+          types.no_constructors(),
+          dict.new(),
+          dict.new(),
+          set.from_list(["other"]),
+        )
+      False -> knowledge_base
+    }
+    let knowledge_base =
+      effects.with_factories(
+        knowledge_base,
+        dict.from_list([#(#("other", "make"), factory)]),
+      )
+    checker.infer_with_returns(
+      module,
+      "app",
+      knowledge_base,
+      [],
+      signatures.empty(),
+      typeinfo.no_reading(),
+      types.all_targets(),
+    ).1
+    |> dict.get("get")
+  }
+  returned(False) |> should.equal(Error(Nil))
+  returned(True) |> should.equal(Ok(types.TLabels(set.from_list(["Stdout"]))))
+}
+
+// A compound pipe's arity read from the types of its callee: one count every
+// target gives stands, and beside a written count it must agree with; with no
+// target giving a function, the written count stands; and two targets giving
+// different counts, or one a function and another none, dispute it, which no
+// written count settles. The pipe here is `True |> { fn(a, b) { .. } }(False)`,
+// whose inline closure writes two parameters.
+pub fn a_disputed_typed_arity_is_not_missing_evidence_test() {
+  let callee = glance.Span(0, 4)
+  let on = fn(reads: List(option.Option(girard.Type))) {
+    typeinfo.ModuleReading(
+      ..typeinfo.no_reading(),
+      by_target: list.index_map(reads, fn(read, index) {
+        typeinfo.TargetTypes(
+          target: string.inspect(index),
+          expressions: case read {
+            Some(type_) -> dict.from_list([#(#(0, 4), type_)])
+            None -> dict.new()
+          },
+          schemes: dict.new(),
+          dropped: typeinfo.holes([]),
+          evidence: typeinfo.no_evidence(),
+        )
+      }),
+    )
+  }
+  let nil = girard.Named("gleam", "Nil", [])
+  let taking = fn(count) { Some(girard.Fn(list.repeat(nil, count), nil)) }
+  let read = fn(reads) { checker.typed_arity(on(reads), callee) }
+  #(
+    read([taking(2), taking(2)]),
+    read([None, None]),
+    read([taking(2), taking(3)]),
+    read([taking(2), None]),
+  )
+  |> should.equal(#(
+    checker.TypedArity(2),
+    checker.NoTypedArity,
+    checker.DisputedArity,
+    checker.DisputedArity,
+  ))
+  #(
+    checker.agreed_arity(checker.TypedArity(2), Some(2)),
+    checker.agreed_arity(checker.TypedArity(2), None),
+    checker.agreed_arity(checker.TypedArity(2), Some(1)),
+    checker.agreed_arity(checker.NoTypedArity, Some(1)),
+    checker.agreed_arity(checker.DisputedArity, Some(1)),
+    checker.agreed_arity(checker.DisputedArity, None),
+  )
+  |> should.equal(#(Some(2), Some(2), None, Some(1), None, None))
+  let assert Ok(module) = glance.module("")
+  let piped =
+    extract.PipedCall(
+      span: glance.Span(0, 10),
+      callee: callee,
+      function: extract.PipedClosure(2),
+      written: 1,
+      inserted: [],
+    )
+  let pipe = fn(reads) {
+    checker.piped_arity(
+      piped,
+      [],
+      checker.PipeEvidence(
+        reading: on(reads),
+        registry: signatures.empty(),
+        function_map: dict.new(),
+      ),
+      extract.build_import_context(module),
+    )
+  }
+  #(
+    pipe([taking(2), taking(2)]),
+    pipe([None, None]),
+    pipe([taking(3), taking(3)]),
+    pipe([taking(2), taking(3)]),
+    pipe([taking(2), None]),
+  )
+  |> should.equal(#(Some(2), Some(2), None, None, None))
 }

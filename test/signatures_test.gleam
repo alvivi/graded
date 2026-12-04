@@ -569,3 +569,30 @@ pub fn a_nameless_slot_is_bound_only_where_it_is_supplied_test() {
   signatures.supplied_slots(slots, [])
   |> should.equal([signatures.NamedSlot(1, "b")])
 }
+
+// A written return type through a malformed alias places nothing: an alias
+// applied with fewer or more arguments than it has parameters, or one whose
+// own definition names it, reads undecided. The well-formed alias places its
+// callback.
+pub fn a_malformed_alias_reads_undecided_test() {
+  let returned = fn(alias: String, written: String) {
+    let assert Ok(module) =
+      glance.module(
+        "pub type Shape"
+        <> alias
+        <> "\n@external(erlang, \"probe\", \"make\")\npub fn make() -> "
+        <> written
+        <> "\n",
+      )
+    signatures.from_glance_module("app", module)
+    |> signatures.lookup_returned(QualifiedName("app", "make"))
+  }
+  returned("(a, b) = fn(a, fn() -> Nil) -> b", "Shape(Bool)")
+  |> should.equal(Some(signatures.Undecided))
+  returned("(a) = fn(a, fn() -> Nil) -> Nil", "Shape(Bool, Int)")
+  |> should.equal(Some(signatures.Undecided))
+  returned("(a) = fn(Shape(a), a) -> Nil", "Shape(Bool)")
+  |> should.equal(Some(signatures.Undecided))
+  returned("(a) = fn(a, fn() -> Nil) -> Nil", "Shape(Bool)")
+  |> should.equal(Some(signatures.Placed([1])))
+}

@@ -147,7 +147,7 @@ effects(render_header) = {Stdout}
 effects(view) = effects(render_header) = {Stdout}
 ```
 
-graded follows local function calls recursively. A call back into a function it is already following, directly or through others, is charged what that function does with the arguments the call passes. The group's summary is a fixed point over the variables of its parameters, a field of a record parameter included:
+graded reads every local function once, as a summary: what calling it costs over the variables of its parameters, and what its result holds. A call back into a function whose summary is still being computed, directly or through others, is charged what that function does with the arguments the call passes. The group's summary is a fixed point over those variables:
 
 ```gleam
 fn a() { b() }
@@ -161,7 +161,7 @@ fn choose(n, f) {
 }
 ```
 
-A call back in that hands on every argument it received, wherever its type can hold a function, adds nothing beyond the walk it is part of: a summary over effects is a constant beside what it runs, so its least fixed point is that walk. Every field path the group's own first walk names is admitted, however many there are: that walk names every path the source writes. A path discovered past those is admitted up to the deepest nesting of the types the group's parameters are written with, beyond the longest path the first walk names, which only a type holding itself outgrows; the number of paths so discovered is admitted up to the group's parameters times the paths so long over the labels its first walk names. A variable past either reads as `[Unknown]`, so a summary of labels and variables settles, and its work depends on the group alone. A function that never calls back into itself takes no fixed point. A summary that applies an operator is given 32 rounds beyond the labels and variables it names, each round's term at most 16 times the size of the body it iterates, and is read as `[Unknown]` where it outgrows either.
+Each member of the group starts from a provisional bottom, and the group is computed again until its head's summary stops changing; a group whose members are all first-order answers with the union of everything its members call. A function value the group hands around — a closure, a capture, a named function returned or stored in a record — is read through the same summaries, so recursion through function values settles the same way. A field path a call back in builds, deeper than any field path the group's own bodies write, reads as `[Unknown]`, which only a type holding itself reaches. A summary is computed on a work allowance of its own, and a group is given 64 rounds and a summary of at most 1,024 term nodes for its head, or 16 times what its first round computed where that is larger; a group past any of these reads as `[Unknown]` for every member, and a reader of it reads that too. A function that never calls back into itself takes no fixed point.
 
 ## Step 6: Soundness and the `[Unknown]` grade
 
