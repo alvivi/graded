@@ -355,17 +355,33 @@ fn answer(lines: List(String), function: String) -> String {
 
 // Every standard-library release the record covers gives the same answers,
 // and so does every lustre release it covers, the standard library pinned.
+// Two builders lustre 5.8.0 adds hold what they are given: `provides` builds
+// an attribute from strings, and `on_double_click` holds its message, charged
+// where the attribute is rendered and not where it is built.
 pub fn catalogued_shapes_read_the_catalogs_answers_test() {
   [
-    #("1.0.5", "5.7.1"),
-    #("1.1.0", "5.7.1"),
-    #("1.2.0", "5.7.1"),
-    #("1.0.5", "5.8.0"),
+    #("1.0.5", "5.7.1", []),
+    #("1.1.0", "5.7.1", []),
+    #("1.2.0", "5.7.1", []),
+    #("1.0.5", "5.8.0", [
+      #("provided_contexts", "[]"),
+      #("double_click_built", "[]"),
+      #("double_click_rendered", "[Stdout]"),
+    ]),
   ]
-  |> list.each(fn(release) { catalogued_shapes_on(release.0, release.1) })
+  |> list.each(fn(release) {
+    let #(stdlib, lustre, added) = release
+    catalogued_shapes_on(stdlib, lustre, added)
+  })
 }
 
-fn catalogued_shapes_on(stdlib: String, lustre: String) -> Nil {
+// The shapes every release reads alike, then `added`, on the standard library
+// `stdlib` and lustre `lustre`.
+fn catalogued_shapes_on(
+  stdlib: String,
+  lustre: String,
+  added: List(#(String, String)),
+) -> Nil {
   let lines = lines_on(stdlib, lustre)
   [
     #("inline_callback_effect", "[Stdout]"),
@@ -388,6 +404,9 @@ fn catalogued_shapes_on(stdlib: String, lustre: String) -> Nil {
     #("fold_step_calling_its_accumulator", "[Unknown]"),
     #("parameter_field_relayed", "[Unknown]"),
     #("built_field_relayed", "[Stdout]"),
+    // The README's `view`.
+    #("readme_view", "[]"),
+    ..added
   ]
   |> list.each(fn(row) {
     let #(function, expected) = row
@@ -407,31 +426,11 @@ pub fn a_standard_library_release_past_the_record_reads_as_written_test() {
   |> should.equal(#("[Stdout, Unknown]", "[Stdout, Unknown]"))
 }
 
-// The README's `view` reads `[]` on every lustre release the record covers;
-// past it, the list arguments it hands the element builders may run.
-pub fn a_pure_view_reads_pure_on_each_lustre_release_reviewed_test() {
-  [#("5.7.1", "[]"), #("5.8.0", "[]"), #("5.9.0", "[Unknown]")]
-  |> list.each(fn(row) {
-    let #(lustre, _) = row
-    #(lustre, answer(lines_on("1.0.5", lustre), "readme_view"))
-    |> should.equal(row)
-  })
-}
-
-// Two builders lustre 5.8.0 adds: `provides` builds an attribute from
-// strings, and `on_double_click` holds its message, charged where the
-// attribute is rendered and not where it is built.
-pub fn the_builders_lustre_five_eight_adds_hold_what_they_are_given_test() {
-  let lines = lines_on("1.0.5", "5.8.0")
-  [
-    #("provided_contexts", "[]"),
-    #("double_click_built", "[]"),
-    #("double_click_rendered", "[Stdout]"),
-  ]
-  |> list.each(fn(row) {
-    let #(function, _) = row
-    #(function, answer(lines, function)) |> should.equal(row)
-  })
+// On a lustre release past the record, the list arguments the README's `view`
+// hands the element builders may run.
+pub fn a_view_on_a_lustre_release_past_the_record_reads_unknown_test() {
+  answer(lines_on("1.0.5", "5.99.0"), "readme_view")
+  |> should.equal("[Unknown]")
 }
 
 // The two untyped shapes are ones the type inference skips: `coverage` lists

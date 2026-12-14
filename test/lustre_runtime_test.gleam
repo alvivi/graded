@@ -10,8 +10,9 @@ import graded
 import graded/internal/types
 import support
 
-// lustre 5.7.1's signatures, its foreign types declared in place.
-const lustre_root =
+// lustre's root module, its foreign types declared in place, with the
+// startup value of `start` and `start_server_component` named `startup`.
+fn lustre_root(startup: String) -> String {
   "import lustre/effect.{type Effect}
 import lustre/element.{type Element}
 
@@ -39,13 +40,13 @@ pub fn element(view: Element(message)) -> App(arguments, Nil, message)
 pub fn start(
   app: App(arguments, model, message),
   onto selector: String,
-  with arguments: arguments,
+  with " <> startup <> ": arguments,
 ) -> Result(Runtime(message), Error)
 
 @external(javascript, \"./lustre.ffi.mjs\", \"start_server_component\")
 pub fn start_server_component(
   app: App(arguments, model, message),
-  with arguments: arguments,
+  with " <> startup <> ": arguments,
 ) -> Result(Runtime(message), Error)
 
 @external(javascript, \"./lustre.ffi.mjs\", \"register\")
@@ -60,8 +61,11 @@ pub fn send(
   message message: RuntimeMessage(message),
 ) -> Nil
 "
+}
 
-const lustre_effect =
+// lustre's effect module, `perform` taking the four callbacks every 5.x
+// release takes and then `late`.
+fn lustre_effect(late: String) -> String {
   "import gleam/dynamic.{type Dynamic}
 import gleam/dynamic/decode.{type Decoder}
 
@@ -84,11 +88,9 @@ pub fn perform(
   emit: fn(String, Json) -> Nil,
   select: fn(Selector(message)) -> Nil,
   root: fn() -> Dynamic,
-  provide: fn(String, Json) -> Nil,
-  subscribe: fn(String, Decoder(message)) -> Nil,
-  unsubscribe: fn(String) -> Nil,
-) -> Nil
+" <> late <> ") -> Nil
 "
+}
 
 const lustre_element =
   "pub type Element(message)
@@ -113,21 +115,21 @@ type Signatures {
 
 fn lustre_sources(signatures: Signatures) -> #(String, String) {
   case signatures {
-    FromFiveSeven -> #(lustre_root, lustre_effect)
-    FromFiveZero -> #(
-      string.replace(lustre_root, "arguments", "start_args"),
-      string.replace(lustre_effect, late_callbacks, ""),
-    )
+    FromFiveZero -> #(lustre_root("start_args"), lustre_effect(""))
+    FromFiveSeven -> #(lustre_root("arguments"), lustre_effect(late_callbacks))
   }
 }
 
 fn perform_callbacks(signatures: Signatures) -> String {
   case signatures {
-    FromFiveZero -> "dispatch, emit, select, root"
-    FromFiveSeven ->
-      "dispatch, emit, select, root, provide, subscribe, unsubscribe"
+    FromFiveZero -> early_callbacks
+    FromFiveSeven -> seven_callbacks
   }
 }
+
+const early_callbacks = "dispatch, emit, select, root"
+
+const seven_callbacks = early_callbacks <> ", provide, subscribe, unsubscribe"
 
 const producers =
   "import lustre.{type App, type Runtime, type RuntimeMessage}
@@ -290,33 +292,22 @@ fn lustre_package(version: String, signatures: Signatures) -> Package {
   ])
 }
 
-// A project installing the standard library and `packages`, whose own
-// modules are `modules`, with the producers' lines and `spec`.
+// A JavaScript project installing the standard library and `packages`,
+// whose own modules are `modules` and whose spec is `spec`.
 fn project(
   directory: String,
   packages: List(Package),
   modules: List(#(String, String)),
   spec: String,
 ) -> String {
-  let installed = [Package("gleam_stdlib", "1.0.5", []), ..packages]
-  let entries =
-    list.map(installed, fn(package) {
-      "  { name = \""
-      <> package.name
-      <> "\", version = \""
-      <> package.version
-      <> "\" },\n"
-    })
-  let records =
-    list.map(installed, fn(package) {
-      package.name <> " = \"" <> package.version <> "\"\n"
-    })
+  let installed =
+    list.map(packages, fn(package) { #(package.name, package.version) })
   let package_files =
     list.flat_map(packages, fn(package) {
-      let directory = "build/packages/" <> package.name
+      let package_directory = "build/packages/" <> package.name
       [
         #(
-          directory <> "/gleam.toml",
+          package_directory <> "/gleam.toml",
           "name = \""
             <> package.name
             <> "\"\nversion = \""
@@ -324,31 +315,32 @@ fn project(
             <> "\"\n",
         ),
         ..list.map(package.modules, fn(module) {
-          #(directory <> "/src/" <> module.0, module.1)
+          #(package_directory <> "/src/" <> module.0, module.1)
         })
       ]
     })
   let root =
-    support.write_fixture(directory, [
-      #("app.graded", producer_lines <> spec),
-      #(
-        "gleam.toml",
-        "name = \"app\"\nversion = \"1.0.0\"\ntarget = \"javascript\"\n",
-      ),
-      #("manifest.toml", "packages = [\n" <> string.concat(entries) <> "]\n"),
-      #(
-        "build/packages/packages.toml",
-        "[packages]\n" <> string.concat(records),
-      ),
-      ..list.append(
-        package_files,
-        list.map(modules, fn(module) { #("src/" <> module.0, module.1) }),
-      )
-    ])
+    support.write_fixture(
+      directory,
+      support.hex_tree("app", [#("gleam_stdlib", "1.0.5"), ..installed])
+        |> list.key_set(
+          "gleam.toml",
+          "name = \"app\"\nversion = \"1.0.0\"\ntarget = \"javascript\"\n",
+        )
+        |> list.append([
+          #("app.graded", spec),
+          ..list.append(
+            package_files,
+            list.map(modules, fn(module) { #("src/" <> module.0, module.1) }),
+          )
+        ]),
+    )
   support.install_stdlib(root)
   root
 }
 
+// The app on lustre `version` with `signatures`, its producers declared and
+// `spec` after them.
 fn runtime_project(
   directory: String,
   version: String,
@@ -359,7 +351,7 @@ fn runtime_project(
     directory,
     [lustre_package(version, signatures)],
     [#("producers.gleam", producers), #("app.gleam", app_source(signatures))],
-    spec,
+    producer_lines <> spec,
   )
 }
 
@@ -375,15 +367,44 @@ fn directory(name: String, version: String) -> String {
   "build/lustre_runtime_" <> name <> "_" <> string.replace(version, ".", "_")
 }
 
-fn answers(version: String, signatures: Signatures) -> List(#(String, String)) {
+// What the app reads on lustre `version` with `signatures`: each function's
+// answer, and each function whose `[Process, Unknown]` budget fails, with the
+// effects past it.
+fn read(
+  version: String,
+  signatures: Signatures,
+) -> #(List(#(String, String)), List(#(String, types.EffectSet))) {
   let root =
-    runtime_project(directory("answers", version), version, signatures, "")
-  let assert Ok(lines) = graded.inferred_lines(root)
+    runtime_project(
+      directory("app", version),
+      version,
+      signatures,
+      "check app.send_to_a_loud_runtime : [Process, Unknown]\ncheck app.send_quietly : [Process, Unknown]\n",
+    )
+  let answers = module_answers(root, "app")
+  let assert Ok(results) = graded.check_project(root)
   support.cleanup(root)
+  let violations =
+    list.flat_map(results, fn(result) {
+      list.map(result.violations, fn(violation) {
+        #(violation.function, violation.explanation.actual)
+      })
+    })
+  #(answers, violations)
+}
+
+// Each function of `module` in the project at `root`, with its inferred
+// effects.
+fn module_answers(root: String, module: String) -> List(#(String, String)) {
+  let assert Ok(lines) = graded.inferred_lines(root)
   list.filter_map(lines, fn(line) {
     case string.split_once(line, " : ") {
-      Ok(#("effects app." <> function, effects)) -> Ok(#(function, effects))
-      _ -> Error(Nil)
+      Ok(#(path, effects)) ->
+        case string.split_once(path, "effects " <> module <> ".") {
+          Ok(#("", function)) -> Ok(#(function, effects))
+          _ -> Error(Nil)
+        }
+      Error(Nil) -> Error(Nil)
     }
   })
 }
@@ -391,11 +412,14 @@ fn answers(version: String, signatures: Signatures) -> List(#(String, String)) {
 // Sending to a runtime runs the runtime and the message, and may reach code the
 // runtime was never given; performing an effect runs it, with what the page
 // installed earlier; registering an app runs it; starting an app runs the app
-// and its startup value, a printing flag that `init` calls included.
+// and its startup value, a printing flag that `init` calls included. A budget
+// that admits `Unknown` still names every known label: a printing runtime's
+// `send` fails `[Process, Unknown]` on the label the runtime carries, and a
+// quiet one's passes.
 pub fn a_runtime_function_reads_what_it_can_reach_test() {
   list.each(releases, fn(release) {
     let #(version, signatures) = release
-    let answers = answers(version, signatures)
+    let #(answers, violations) = read(version, signatures)
     [
       #("send_to_a_loud_runtime", "[Process, Stdout, Unknown]"),
       #("send_a_loud_message", "[Http, Process, Unknown]"),
@@ -416,36 +440,9 @@ pub fn a_runtime_function_reads_what_it_can_reach_test() {
       #(version, function, list.key_find(answers, function))
       |> should.equal(#(version, function, Ok(expected)))
     })
-  })
-}
-
-// A budget that admits `Unknown` still names every known label: a printing
-// runtime's `send` fails `[Process, Unknown]` on the label the runtime
-// carries, and a quiet one's passes.
-pub fn a_send_to_a_printing_runtime_fails_a_budget_without_its_label_test() {
-  list.each(releases, fn(release) {
-    let #(version, signatures) = release
-    let root =
-      runtime_project(
-        directory("budget", version),
-        version,
-        signatures,
-        "check app.send_to_a_loud_runtime : [Process, Unknown]\ncheck app.send_quietly : [Process, Unknown]\n",
-      )
-    let assert Ok(results) = graded.check_project(root)
-    support.cleanup(root)
-    #(
-      version,
-      list.flat_map(results, fn(result) {
-        list.map(result.violations, fn(violation) {
-          #(violation.function, violation.explanation.actual)
-        })
-      }),
-    )
+    #(version, violations)
     |> should.equal(
-      #(version, [
-        #("send_to_a_loud_runtime", types.from_labels(["Stdout"])),
-      ]),
+      #(version, [#("send_to_a_loud_runtime", types.from_labels(["Stdout"]))]),
     )
   })
 }
@@ -492,7 +489,7 @@ import expectations
 " <> callback_definitions <> "pub fn navigate() {
   effect.perform(
     modem.push(\"/next\", None, None),
-    dispatch, emit, select, root, provide, subscribe, unsubscribe,
+    " <> seven_callbacks <> ",
   )
 }
 
@@ -503,7 +500,7 @@ pub fn build_a_loud_request() {
 pub fn perform_a_loud_request() {
   effect.perform(
     lustre_http.get(\"/api\", expectations.loud()),
-    dispatch, emit, select, root, provide, subscribe, unsubscribe,
+    " <> seven_callbacks <> ",
   )
 }
 "
@@ -525,24 +522,12 @@ fn requests_read(
           #("lustre_http.gleam", lustre_http),
         ]),
       ],
-      [
-        #("producers.gleam", producers),
-        #("expectations.gleam", expectations),
-        #("requests.gleam", requests),
-      ],
+      [#("expectations.gleam", expectations), #("requests.gleam", requests)],
       "assume expectations.loud : [] where carries : [Stdout]\n",
     )
-  let assert Ok(lines) = graded.inferred_lines(root)
+  let answers = module_answers(root, "requests")
   let assert Ok(why) = graded.run_why(root, "requests.perform_a_loud_request")
   support.cleanup(root)
-  let answers =
-    list.filter_map(lines, fn(line) {
-      case string.split_once(line, " : ") {
-        Ok(#("effects requests." <> function, effects)) ->
-          Ok(#(function, effects))
-        _ -> Error(Nil)
-      }
-    })
   let contribution =
     string.split(why, "\n")
     |> list.find_map(fn(line) {
@@ -564,8 +549,8 @@ pub fn modem_and_lustre_http_read_their_contracts_on_reviewed_releases_test() {
   [
     #("2.1.3", "1.1.1", "[Dom, Unknown]", "[Http]", "effects [Http, Stdout]"),
     #(
-      "2.1.4",
-      "1.1.2",
+      "2.99.0",
+      "1.99.0",
       "[Unknown]",
       "[Http, Stdout]",
       "unresolved effects [Unknown]",

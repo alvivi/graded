@@ -3,7 +3,7 @@
 // the entries of that one record that apply to the release.
 
 import catalog_freshness.{
-  AtOrBelow, AuditMissing, AuditUnreadable, Covered, HighestBundled,
+  AtOrBelow, AuditMissing, AuditUnreadable, Covered, HighestBundled, NotBundled,
   ReleaseUnreadable, Uncovered,
 }
 import gleam/dict
@@ -65,6 +65,8 @@ pub fn a_release_reads_the_record_beside_the_file_the_loader_selects_test() {
       AuditUnreadable("1.0.0", "catalog/other@1.0.0.audit", 2),
     ),
     #(#("pkg", "1.5"), ReleaseUnreadable("1.5")),
+    #(#("pkg", "1.+2.3"), ReleaseUnreadable("1.+2.3")),
+    #(#("absent", "1.0.0"), NotBundled("1.0.0")),
   ]
   |> list.each(fn(case_) {
     let #(#(package, release), expected) = case_
