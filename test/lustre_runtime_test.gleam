@@ -314,6 +314,7 @@ fn project(
 const releases = [
   #("5.0.0", FromFiveZero),
   #("5.7.1", FromFiveSeven),
+  #("5.8.0", FromFiveSeven),
 ]
 
 fn directory(name: String, version: String) -> String {

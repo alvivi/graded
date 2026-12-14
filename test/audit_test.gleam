@@ -360,9 +360,7 @@ pub fn the_standard_library_record_covers_each_release_it_reviewed_test() {
 // it covers and on no later one; `lustre.register` is listed unreviewed and is
 // reviewed on none.
 pub fn the_lustre_record_reviews_its_runtime_contracts_test() {
-  let assert Ok(text) =
-    simplifile.read(support.catalog_directory() <> "/lustre@5.0.0.audit")
-  let assert Ok(file) = audit.parse(text)
+  let file = lustre_record()
   let runtime = [
     QualifiedName("lustre", "send"),
     QualifiedName("lustre", "start"),
@@ -382,7 +380,12 @@ pub fn the_lustre_record_reviews_its_runtime_contracts_test() {
     "assume lustre.start_server_component(app: [a], with: [s]) : [Process, Unknown] where runs : [a, s]",
     "assume lustre/effect.perform(effect: [e]) : [Unknown] where runs : [e]",
   ])
-  [#(#(5, 0, 0), True), #(#(5, 7, 1), True), #(#(5, 9, 0), False)]
+  [
+    #(#(5, 0, 0), True),
+    #(#(5, 7, 1), True),
+    #(#(5, 8, 0), True),
+    #(#(5, 9, 0), False),
+  ]
   |> list.each(fn(row) {
     let #(version, reviewed) = row
     let applicable = audit.applicable(file, version)
@@ -402,6 +405,120 @@ pub fn the_lustre_record_reviews_its_runtime_contracts_test() {
     set.contains(audit.applicable(file, version).reviewed, register)
   })
   |> should.equal([])
+}
+
+fn lustre_record() -> audit.AuditFile {
+  let assert Ok(text) =
+    simplifile.read(support.catalog_directory() <> "/lustre@5.0.0.audit")
+  let assert Ok(file) = audit.parse(text)
+  file
+}
+
+// The attribute builders lustre 5.8.0 adds.
+const attributes_added_in_five_eight =
+  "
+accumulate additive alignment_baseline amplitude attribute_name attribute_type
+azimuth base_frequency baseline_shift begin bias by calc_mode cite clip
+clip_path clip_path_units clip_rule color color_interpolation
+color_interpolation_filters cursor cx cy d diffuse_constant direction display
+divisor dominant_baseline dur dx dy e edge_mode elevation end exponent fill
+fill_opacity fill_rule filter filter_units flood_color flood_opacity
+font_family font_size font_size_adjust font_stretch font_style font_variant
+font_weight font_width fr from fx fy glyph_orientation_horizontal
+glyph_orientation_vertical gradient_transform gradient_units image_rendering
+in2 in_ intercept k1 k2 k3 k4 kernel_matrix kernel_unit_length key_points
+key_splines key_times length_adjust letter_spacing lighting_color
+limiting_cone_angle marker_end marker_height marker_mid marker_start
+marker_units marker_width mask mask_content_units mask_units mode num_octaves
+offset opacity operator order orient origin overflow paint_order path
+path_length pattern_content_units pattern_transform pattern_units
+pointer_events points points_at_x points_at_y points_at_z preserve_alpha
+preserve_aspect_ratio primitive_units r radius ref_x ref_y repeat_count
+repeat_dur required_extensions required_features restart result rotate rx ry
+scale seed shape_rendering side slope spacing specular_constant
+specular_exponent spread_method start_offset std_deviation stitch_tiles
+stop_color stop_opacity stroke stroke_dasharray stroke_dashoffset
+stroke_linecap stroke_linejoin stroke_miterlimit stroke_opacity stroke_width
+surface_scale system_language table_values target_x target_y text_anchor
+text_decoration text_length text_overflow text_rendering to transform
+transform_origin unicode_bidi values vector_effect version view_box visibility
+white_space word_spacing writing_mode x x1 x2 x_channel_selector y y1 y2
+y_channel_selector z
+"
+
+// On 5.8.0, lustre's record covers what it covers on 5.7.1 and the names 5.8.0
+// adds: the attribute builders and `event.on_double_click`, which hold what
+// they are given, and `server_component.provides`, reviewed. Each new name
+// applies on 5.8.0 alone, and every block the release extends applies on it.
+pub fn the_lustre_record_covers_the_names_five_eight_adds_test() {
+  let file = lustre_record()
+  let builders =
+    string.split(attributes_added_in_five_eight, on: "\n")
+    |> list.flat_map(string.split(_, on: " "))
+    |> list.filter(fn(name) { name != "" })
+    |> list.map(QualifiedName("lustre/attribute", _))
+    |> list.prepend(QualifiedName("lustre/event", "on_double_click"))
+    |> set.from_list
+  let provides = QualifiedName("lustre/server_component", "provides")
+  let added = set.insert(builders, provides)
+  set.size(builders) |> should.equal(177)
+  let before = audit.applicable(file, #(5, 7, 1))
+  let after = audit.applicable(file, #(5, 8, 0))
+  after.container_results
+  |> should.equal(set.union(before.container_results, builders))
+  after.reviewed |> should.equal(set.union(before.reviewed, added))
+  let named_at = fn(version) {
+    list.filter_map(file.entries, fn(entry) {
+      case entry {
+        ReviewedName(name:, ..) ->
+          case
+            audit.applicable(audit.AuditFile([entry]), version).reviewed
+            |> set.contains(name)
+          {
+            True -> Ok(name)
+            False -> Error(Nil)
+          }
+        _ -> Error(Nil)
+      }
+    })
+    |> set.from_list
+  }
+  set.difference(named_at(#(5, 8, 0)), named_at(#(5, 7, 1)))
+  |> should.equal(set.from_list([provides]))
+  [#(5, 7, 1), #(5, 8, 1), #(5, 9, 0)]
+  |> list.each(fn(version) {
+    #(
+      version,
+      set.intersection(audit.applicable(file, version).reviewed, added),
+    )
+    |> should.equal(#(version, set.new()))
+  })
+  // One name from each block, by its first release.
+  [
+    QualifiedName("lustre", "application"),
+    QualifiedName("lustre/attribute", "abbr"),
+    QualifiedName("lustre/dev/query", "has"),
+    QualifiedName("lustre/component", "delegates_focus"),
+    QualifiedName("lustre/attribute", "as_"),
+    QualifiedName("lustre", "factory"),
+    QualifiedName("lustre/component", "on_adopt"),
+    QualifiedName("lustre/attribute", "closedby"),
+  ]
+  |> list.each(fn(name) {
+    #(
+      name,
+      set.contains(after.reviewed, name),
+      set.contains(audit.applicable(file, #(5, 9, 0)).reviewed, name),
+    )
+    |> should.equal(#(name, True, False))
+  })
+  // The block that ends at 5.5.2 stays there.
+  let ended = QualifiedName("lustre/component", "new")
+  #(
+    set.contains(audit.applicable(file, #(5, 5, 2)).reviewed, ended),
+    set.contains(after.reviewed, ended),
+  )
+  |> should.equal(#(True, False))
 }
 
 fn answered_paths(catalog: types.GradedFile) -> set.Set(String) {
