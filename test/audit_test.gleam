@@ -356,6 +356,54 @@ pub fn the_standard_library_record_covers_each_release_it_reviewed_test() {
   })
 }
 
+// lustre's record stages the runtime contracts, each reviewed on every release
+// it covers and on no later one; `lustre.register` is listed unreviewed and is
+// reviewed on none.
+pub fn the_lustre_record_reviews_its_runtime_contracts_test() {
+  let assert Ok(text) =
+    simplifile.read(support.catalog_directory() <> "/lustre@5.0.0.audit")
+  let assert Ok(file) = audit.parse(text)
+  let runtime = [
+    QualifiedName("lustre", "send"),
+    QualifiedName("lustre", "start"),
+    QualifiedName("lustre", "start_server_component"),
+    QualifiedName("lustre/effect", "perform"),
+  ]
+  audit.contracts(file)
+  |> list.filter(fn(assume) {
+    annotation.assume_qualified_name(assume)
+    |> result.map(list.contains(runtime, _))
+    |> result.unwrap(False)
+  })
+  |> list.map(annotation.format_assume)
+  |> should.equal([
+    "assume lustre.send(runtime: [r], message: [m]) : [Process, Unknown] where runs : [r, m]",
+    "assume lustre.start(app: [a], with: [s]) : [Dom, Process, Unknown] where runs : [a, s]",
+    "assume lustre.start_server_component(app: [a], with: [s]) : [Process, Unknown] where runs : [a, s]",
+    "assume lustre/effect.perform(effect: [e]) : [Unknown] where runs : [e]",
+  ])
+  [#(#(5, 0, 0), True), #(#(5, 7, 1), True), #(#(5, 9, 0), False)]
+  |> list.each(fn(row) {
+    let #(version, reviewed) = row
+    let applicable = audit.applicable(file, version)
+    #(version, list.map(runtime, set.contains(applicable.reviewed, _)))
+    |> should.equal(#(version, list.map(runtime, fn(_) { reviewed })))
+  })
+  let register = QualifiedName("lustre", "register")
+  list.any(file.entries, fn(entry) {
+    case entry {
+      Unreviewed(path: "lustre.register", ..) -> True
+      _ -> False
+    }
+  })
+  |> should.be_true
+  [#(5, 9, 0), ..list.flat_map(file.entries, covered_versions)]
+  |> list.filter(fn(version) {
+    set.contains(audit.applicable(file, version).reviewed, register)
+  })
+  |> should.equal([])
+}
+
 fn answered_paths(catalog: types.GradedFile) -> set.Set(String) {
   list.fold(catalog.lines, set.new(), fn(acc, line) {
     case line {

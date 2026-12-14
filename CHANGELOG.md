@@ -36,6 +36,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `lustre.send`, `lustre.start`, `lustre.start_server_component`,
+  `lustre.register` and `lustre/effect.perform` read `Unknown` beside every
+  label their arguments carry, on every lustre 5 release the catalog's review
+  covers: each can run code the call was never handed, such as callbacks a
+  page or a server component installed earlier. `send` charges the runtime as
+  well as the message, so a send to a runtime whose app prints read
+  `[Process]` and now reads `[Process, Stdout, Unknown]`, and the two start
+  functions charge the startup value as well as the app, so an `init` that
+  calls a printing startup value reads `Stdout` where it started. A `check`
+  that passed over one of these calls now fails unless its budget admits
+  `Unknown` and names every label the arguments carry.
 - A function a call returns, applied to arguments, binds each callback to
   the argument at its own position in the returned function's type, written
   or inferred. `producer.make()(True, loud)` over

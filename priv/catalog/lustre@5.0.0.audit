@@ -1,9 +1,12 @@
 // lustre, reviewed against the source of every release from 5.0.0 to 5.7.1.
 // The element, attribute, event, effect and component builders only hold
-// what they are given. Starting or registering an application runs it;
-// rendering or querying an element runs the views it holds (memoised
-// elements, from 5.5.0); performing an effect runs it. What an application
-// built by application, simple or component carries is undescribed.
+// what they are given. Starting or registering an application runs it, and
+// starting it runs its startup value; sending to a runtime runs the runtime
+// and the message; rendering or querying an element runs the views it holds
+// (memoised elements, from 5.5.0); performing an effect runs it. Sending,
+// starting, registering and performing can also reach code the call was
+// never handed, and read Unknown for it. What an application built by
+// application, simple or component carries is undescribed.
 
 covers 5.0.0 to 5.7.1
 container lustre/internals/mutable_map.MutableMap
@@ -13,11 +16,11 @@ container_result lustre.dispatch
 container_result lustre.element
 reviewed lustre.is_browser
 reviewed lustre.is_registered
-contract lustre.send(message: [message]) : [Process] where runs : [message]
+contract lustre.send(runtime: [r], message: [m]) : [Process, Unknown] where runs : [r, m]
 reviewed lustre.shutdown
 contract lustre.simple(init: [init], update: [update], view: [view]) : [init, update, view] where runs : []
-contract lustre.start(app: [a]) : [Process, Dom] where runs : [a]
-contract lustre.start_server_component(app: [a]) : [Process] where runs : [a]
+contract lustre.start(app: [a], with: [s]) : [Process, Dom, Unknown] where runs : [a, s]
+contract lustre.start_server_component(app: [a], with: [s]) : [Process, Unknown] where runs : [a, s]
 container_result lustre/attribute.accept
 container_result lustre/attribute.accept_charset
 container_result lustre/attribute.accesskey
@@ -203,7 +206,7 @@ contract lustre/effect.from(effect: [effect]) : [effect([])] where carries : [ef
 container_result lustre/effect.map
 contract lustre/effect.map(effect: [effect], f: [f]) : [f] where runs : [], relay : f(effect)
 container_result lustre/effect.none
-contract lustre/effect.perform(effect: [effect]) : [] where runs : [effect]
+contract lustre/effect.perform(effect: [e]) : [Unknown] where runs : [e]
 container_result lustre/effect.select
 container_result lustre/element.advanced
 container_result lustre/element.element
