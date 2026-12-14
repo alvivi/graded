@@ -448,9 +448,10 @@ y_channel_selector z
 
 // On 5.8.0, lustre's record covers what it covers on 5.7.1 and the names 5.8.0
 // adds: the attribute builders and `event.on_double_click`, which hold what
-// they are given, and `server_component.provides`, reviewed. No new name
-// applies on 5.7.1, nothing applies past 5.8.0, and every block the release
-// extends applies on it.
+// they are given, and `server_component.provides`, reviewed, the one name its
+// `reviewed` entries add. No new name applies on 5.7.1 or on 5.9.0, nothing
+// applies on 5.8.1, and every block the release extends applies on it and
+// not on 5.9.0.
 pub fn the_lustre_record_covers_the_names_five_eight_adds_test() {
   let file = bundled_record("lustre@5.0.0")
   let builders =
@@ -468,8 +469,15 @@ pub fn the_lustre_record_covers_the_names_five_eight_adds_test() {
   after.container_results
   |> should.equal(set.union(before.container_results, builders))
   after.reviewed |> should.equal(set.union(before.reviewed, added))
+  set.difference(
+    reviewed_entries_at(file, #(5, 8, 0)),
+    reviewed_entries_at(file, #(5, 7, 1)),
+  )
+  |> should.equal(set.from_list([provides]))
   set.intersection(before.reviewed, added) |> should.equal(set.new())
   audit.applicable(file, #(5, 8, 1)) |> should.equal(audit.empty())
+  let later = audit.applicable(file, #(5, 9, 0))
+  set.intersection(later.reviewed, added) |> should.equal(set.new())
   // One name from each block, by its first release.
   [
     QualifiedName("lustre", "application"),
@@ -482,7 +490,12 @@ pub fn the_lustre_record_covers_the_names_five_eight_adds_test() {
     QualifiedName("lustre/attribute", "closedby"),
   ]
   |> list.each(fn(name) {
-    #(name, set.contains(after.reviewed, name)) |> should.equal(#(name, True))
+    #(
+      name,
+      set.contains(after.reviewed, name),
+      set.contains(later.reviewed, name),
+    )
+    |> should.equal(#(name, True, False))
   })
   // The block that ends at 5.5.2 stays there.
   let ended = QualifiedName("lustre/component", "new")
@@ -491,6 +504,28 @@ pub fn the_lustre_record_covers_the_names_five_eight_adds_test() {
     set.contains(after.reviewed, ended),
   )
   |> should.equal(#(True, False))
+}
+
+// The names the record's `reviewed` entries list over `version`, every other
+// kind of entry left out.
+fn reviewed_entries_at(
+  file: audit.AuditFile,
+  version: audit.Version,
+) -> set.Set(types.QualifiedName) {
+  list.filter_map(file.entries, fn(entry) {
+    case entry {
+      ReviewedName(name:, ..) ->
+        case
+          audit.applicable(audit.AuditFile([entry]), version).reviewed
+          |> set.contains(name)
+        {
+          True -> Ok(name)
+          False -> Error(Nil)
+        }
+      _ -> Error(Nil)
+    }
+  })
+  |> set.from_list
 }
 
 // Each modem and lustre_http record speaks for every name it lists on the

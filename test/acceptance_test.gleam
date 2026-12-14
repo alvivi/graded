@@ -356,8 +356,11 @@ fn answer(lines: List(String), function: String) -> String {
 // Every standard-library release the record covers gives the same answers,
 // and so does every lustre release it covers, the standard library pinned.
 // Two builders lustre 5.8.0 adds hold what they are given: `provides` builds
-// an attribute from strings, and `on_double_click` holds its message, charged
-// where the attribute is rendered and not where it is built.
+// an attribute from strings, and `on_double_click` holds its message. Building
+// the attribute reads `[]`; `element.to_string` over an element holding it
+// is charged what the element carries, `[Stdout]`, by the serializer's
+// contract `runs : [element]`. lustre 5.8.0's serializer itself skips event
+// attributes and never runs the message.
 pub fn catalogued_shapes_read_the_catalogs_answers_test() {
   [
     #("1.0.5", "5.7.1", []),
@@ -426,10 +429,10 @@ pub fn a_standard_library_release_past_the_record_reads_as_written_test() {
   |> should.equal(#("[Stdout, Unknown]", "[Stdout, Unknown]"))
 }
 
-// On a lustre release past the record, the list arguments the README's `view`
+// On lustre 5.9.0, past the record, the list arguments the README's `view`
 // hands the element builders may run.
 pub fn a_view_on_a_lustre_release_past_the_record_reads_unknown_test() {
-  answer(lines_on("1.0.5", "5.99.0"), "readme_view")
+  answer(lines_on("1.0.5", "5.9.0"), "readme_view")
   |> should.equal("[Unknown]")
 }
 

@@ -38,22 +38,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `lustre.send`, `lustre.start`, `lustre.start_server_component`,
   `lustre.register` and `lustre/effect.perform` read `Unknown` beside every
-  label their arguments carry, on every lustre 5 release the catalog's review
-  covers: each can run code the call was never handed, such as callbacks a
-  page or a server component installed earlier. `send` charges the runtime as
-  well as the message, so a send to a runtime whose app prints read
-  `[Process]` and now reads `[Process, Stdout, Unknown]`, and the two start
-  functions charge the startup value as well as the app, so an `init` that
-  calls a printing startup value reads `Stdout` where it started. A `check`
-  that passed over one of these calls now fails unless its budget admits
+  label their arguments carry, on every lustre 5 release: each can run code
+  the call was never handed, such as callbacks a page or a server component
+  installed earlier. `send` charges the runtime as well as the message, so a
+  send to a runtime known to carry `Stdout` (a producer declared
+  `where carries : [Stdout]`) read `[Process]` on lustre 5.0.0 to 5.7.1
+  and now reads `[Process, Stdout, Unknown]`, and the two start functions
+  charge the startup value as well as the app, so an `init` that calls a
+  printing startup value reads `Stdout` where it started. A `check` that
+  passed over one of these calls now fails unless its budget admits
   `Unknown` and names every label the arguments carry.
 - An app on lustre 5.8.0 reads what it reads on 5.7.1: the bundled catalog's
   review of lustre covers 5.8.0, where it stopped at 5.7.1 and a newer
   release read every line as written. A pure `view` built from `html.div`
   read `[Unknown]` and reads `[]` again, so the README's
-  `check app.view : []` passes. Each name 5.8.0 adds, 176 attribute builders,
-  `event.on_double_click` and `server_component.provides`, holds only what it
-  is given.
+  `check app.view : []` passes. The builders 5.8.0 adds, 176 attribute
+  builders, `event.on_double_click` and `server_component.provides`, hold
+  only what they are given.
 - On modem 2.1.1 to 2.1.3 and lustre_http 1.1.0 and 1.1.1, the current
   releases, performing `modem.push("/next", None, None)` reads
   `[Dom, Unknown]` where it read `[Unknown]`, and `lustre_http.get` charges
