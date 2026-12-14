@@ -6,6 +6,7 @@
 // the repository root with `gleam run -m catalog_freshness`; it asks hex.pm
 // through `curl`, and exits non-zero when a row could not be read.
 
+import filepath
 import gleam/dynamic/decode
 import gleam/int
 import gleam/io
@@ -13,14 +14,12 @@ import gleam/json
 import gleam/list
 import gleam/option.{None, Some}
 import gleam/result
-import gleam/set
 import gleam/string
 import graded/internal/audit
 import graded/internal/effects
 import shellout
 import simplifile
-
-const catalog_directory = "priv/catalog"
+import support
 
 // What one package's row says about its newest stable release.
 pub type Row {
@@ -53,39 +52,26 @@ pub type Selection {
 }
 
 pub fn main() -> Nil {
-  case effects.bundled_catalog_files(catalog_directory) {
-    Error(cause) -> {
-      io.println_error(
-        "could not read "
-        <> catalog_directory
-        <> ": "
-        <> simplifile.describe_error(cause),
-      )
-      halt(1)
-    }
-    Ok(files) -> {
-      let rows =
-        list.map(packages(files), fn(package) {
-          let row = case latest_stable(package) {
-            Ok(release) -> freshness(files, read, package, release)
-            Error(row) -> row
-          }
-          io.println(render(package, row))
-          row
-        })
-      case list.all(rows, is_read) {
-        True -> Nil
-        False -> halt(1)
+  let files = support.bundled_catalog()
+  let rows =
+    list.map(packages(files), fn(package) {
+      let row = case latest_stable(package) {
+        Ok(release) -> freshness(files, read, package, release)
+        Error(row) -> row
       }
-    }
+      io.println(render(package, row))
+      row
+    })
+  case list.all(rows, is_read) {
+    True -> Nil
+    False -> halt(1)
   }
 }
 
 // The packages the catalog bundles a file for, sorted.
 pub fn packages(files: List(effects.CatalogFile)) -> List(String) {
   list.map(files, fn(file) { file.package })
-  |> set.from_list
-  |> set.to_list
+  |> list.unique
   |> list.sort(string.compare)
 }
 
@@ -98,11 +84,14 @@ pub fn freshness(
   package: String,
   release: String,
 ) -> Row {
-  case version(release), effects.select_catalog_file(files, package, release) {
+  case
+    effects.strict_semver(release),
+    effects.select_catalog_file(files, package, release)
+  {
     Error(Nil), _ -> ReleaseUnreadable(release)
     Ok(_), Error(Nil) -> NotBundled(release)
     Ok(parsed), Ok(chosen) -> {
-      let path = string.drop_end(chosen.file.path, 7) <> ".audit"
+      let path = filepath.strip_extension(chosen.file.path) <> ".audit"
       let selection = case chosen {
         effects.Selected(..) -> AtOrBelow
         effects.HighestBundled(..) -> HighestBundled
@@ -118,13 +107,6 @@ pub fn freshness(
           }
       }
     }
-  }
-}
-
-fn version(release: String) -> Result(audit.Version, Nil) {
-  case list.map(string.split(release, "."), int.parse) {
-    [Ok(major), Ok(minor), Ok(patch)] -> Ok(#(major, minor, patch))
-    _ -> Error(Nil)
   }
 }
 
@@ -161,29 +143,23 @@ fn latest_stable(package: String) -> Result(String, Row) {
 pub fn render(package: String, row: Row) -> String {
   case row {
     Covered(release:, audit:, selection:) ->
-      package
-      <> " "
-      <> release
-      <> ": covered by "
-      <> file_name(audit)
-      <> selected(selection)
+      checked(package, release, "covered by", audit, selection)
     Uncovered(release:, audit:, selection:) ->
-      package
-      <> " "
-      <> release
-      <> ": not covered by "
-      <> file_name(audit)
-      <> selected(selection)
+      checked(package, release, "not covered by", audit, selection)
     NotBundled(release:) ->
       package <> " " <> release <> ": the catalog bundles no file for it"
     AuditMissing(release:, audit:) ->
-      package <> " " <> release <> ": no audit record " <> file_name(audit)
+      package
+      <> " "
+      <> release
+      <> ": no audit record "
+      <> filepath.base_name(audit)
     AuditUnreadable(release:, audit:, line:) ->
       package
       <> " "
       <> release
       <> ": "
-      <> file_name(audit)
+      <> filepath.base_name(audit)
       <> " does not parse at line "
       <> int.to_string(line)
     ReleaseUnreadable(release:) ->
@@ -196,15 +172,25 @@ pub fn render(package: String, row: Row) -> String {
   }
 }
 
-fn selected(selection: Selection) -> String {
-  case selection {
+fn checked(
+  package: String,
+  release: String,
+  verdict: String,
+  audit: String,
+  selection: Selection,
+) -> String {
+  let stand_in = case selection {
     AtOrBelow -> ""
     HighestBundled -> " (no catalog file at or below it; the highest stands in)"
   }
-}
-
-fn file_name(path: String) -> String {
-  string.split(path, "/") |> list.last |> result.unwrap(path)
+  package
+  <> " "
+  <> release
+  <> ": "
+  <> verdict
+  <> " "
+  <> filepath.base_name(audit)
+  <> stand_in
 }
 
 fn is_read(row: Row) -> Bool {

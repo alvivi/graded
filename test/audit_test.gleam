@@ -328,9 +328,7 @@ pub fn every_bundled_record_names_what_its_catalog_file_answers_for_test() {
 // gleam_stdlib's record covers every release from 1.0.0 to 1.2.0, and
 // `gleam/dynamic/decode.identity`, added in 1.2.0, on 1.2.0 alone.
 pub fn the_standard_library_record_covers_each_release_it_reviewed_test() {
-  let assert Ok(text) =
-    simplifile.read(support.catalog_directory() <> "/gleam_stdlib@1.0.0.audit")
-  let assert Ok(file) = audit.parse(text)
+  let file = bundled_record("gleam_stdlib@1.0.0")
   let covered = fn(version) {
     let applicable = audit.applicable(file, version)
     #(
@@ -360,7 +358,7 @@ pub fn the_standard_library_record_covers_each_release_it_reviewed_test() {
 // it covers and on no later one; `lustre.register` is listed unreviewed and is
 // reviewed on none.
 pub fn the_lustre_record_reviews_its_runtime_contracts_test() {
-  let file = lustre_record()
+  let file = bundled_record("lustre@5.0.0")
   let runtime = [
     QualifiedName("lustre", "send"),
     QualifiedName("lustre", "start"),
@@ -401,15 +399,17 @@ pub fn the_lustre_record_reviews_its_runtime_contracts_test() {
   })
   |> should.be_true
   [#(5, 9, 0), ..list.flat_map(file.entries, covered_versions)]
+  |> list.unique
   |> list.filter(fn(version) {
     set.contains(audit.applicable(file, version).reviewed, register)
   })
   |> should.equal([])
 }
 
-fn lustre_record() -> audit.AuditFile {
+// The record beside the bundled catalog file `name`.
+fn bundled_record(name: String) -> audit.AuditFile {
   let assert Ok(text) =
-    simplifile.read(support.catalog_directory() <> "/lustre@5.0.0.audit")
+    simplifile.read(support.catalog_directory() <> "/" <> name <> ".audit")
   let assert Ok(file) = audit.parse(text)
   file
 }
@@ -448,10 +448,11 @@ y_channel_selector z
 
 // On 5.8.0, lustre's record covers what it covers on 5.7.1 and the names 5.8.0
 // adds: the attribute builders and `event.on_double_click`, which hold what
-// they are given, and `server_component.provides`, reviewed. Each new name
-// applies on 5.8.0 alone, and every block the release extends applies on it.
+// they are given, and `server_component.provides`, reviewed. No new name
+// applies on 5.7.1, nothing applies past 5.8.0, and every block the release
+// extends applies on it.
 pub fn the_lustre_record_covers_the_names_five_eight_adds_test() {
-  let file = lustre_record()
+  let file = bundled_record("lustre@5.0.0")
   let builders =
     string.split(attributes_added_in_five_eight, on: "\n")
     |> list.flat_map(string.split(_, on: " "))
@@ -467,32 +468,8 @@ pub fn the_lustre_record_covers_the_names_five_eight_adds_test() {
   after.container_results
   |> should.equal(set.union(before.container_results, builders))
   after.reviewed |> should.equal(set.union(before.reviewed, added))
-  let named_at = fn(version) {
-    list.filter_map(file.entries, fn(entry) {
-      case entry {
-        ReviewedName(name:, ..) ->
-          case
-            audit.applicable(audit.AuditFile([entry]), version).reviewed
-            |> set.contains(name)
-          {
-            True -> Ok(name)
-            False -> Error(Nil)
-          }
-        _ -> Error(Nil)
-      }
-    })
-    |> set.from_list
-  }
-  set.difference(named_at(#(5, 8, 0)), named_at(#(5, 7, 1)))
-  |> should.equal(set.from_list([provides]))
-  [#(5, 7, 1), #(5, 8, 1), #(5, 9, 0)]
-  |> list.each(fn(version) {
-    #(
-      version,
-      set.intersection(audit.applicable(file, version).reviewed, added),
-    )
-    |> should.equal(#(version, set.new()))
-  })
+  set.intersection(before.reviewed, added) |> should.equal(set.new())
+  audit.applicable(file, #(5, 8, 1)) |> should.equal(audit.empty())
   // One name from each block, by its first release.
   [
     QualifiedName("lustre", "application"),
@@ -505,12 +482,7 @@ pub fn the_lustre_record_covers_the_names_five_eight_adds_test() {
     QualifiedName("lustre/attribute", "closedby"),
   ]
   |> list.each(fn(name) {
-    #(
-      name,
-      set.contains(after.reviewed, name),
-      set.contains(audit.applicable(file, #(5, 9, 0)).reviewed, name),
-    )
-    |> should.equal(#(name, True, False))
+    #(name, set.contains(after.reviewed, name)) |> should.equal(#(name, True))
   })
   // The block that ends at 5.5.2 stays there.
   let ended = QualifiedName("lustre/component", "new")
@@ -547,9 +519,7 @@ pub fn the_modem_and_lustre_http_records_cover_their_releases_test() {
   ]
   |> list.each(fn(record) {
     let #(name, rows) = record
-    let assert Ok(text) =
-      simplifile.read(support.catalog_directory() <> "/" <> name <> ".audit")
-    let assert Ok(file) = audit.parse(text)
+    let file = bundled_record(name)
     let listed =
       list.filter_map(file.entries, fn(entry) {
         option.to_result(named(entry), Nil)
@@ -623,6 +593,7 @@ pub fn every_published_contract_is_the_one_its_record_staged_test() {
     let reviewed =
       file.entries
       |> list.flat_map(covered_versions)
+      |> list.unique
       |> list.fold(set.new(), fn(acc, version) {
         set.union(acc, audit.applicable(file, version).reviewed)
       })
