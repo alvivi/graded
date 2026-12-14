@@ -54,6 +54,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `check app.view : []` passes. Each name 5.8.0 adds, 176 attribute builders,
   `event.on_double_click` and `server_component.provides`, holds only what it
   is given.
+- The bundled catalog's reviews cover modem 2.1.1 to 2.1.3 and lustre_http
+  1.1.0 and 1.1.1, where they stopped at 2.1.0 and 1.0.0. On the current
+  releases, performing `modem.push("/next", None, None)` reads
+  `[Dom, Unknown]` where it read `[Unknown]`, and `lustre_http.get` charges
+  what its expectation carries where the request is performed, not where it
+  is built.
 - A function a call returns, applied to arguments, binds each callback to
   the argument at its own position in the returned function's type, written
   or inferred. `producer.make()(True, loud)` over

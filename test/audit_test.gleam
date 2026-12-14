@@ -521,6 +521,49 @@ pub fn the_lustre_record_covers_the_names_five_eight_adds_test() {
   |> should.equal(#(True, False))
 }
 
+// Each modem and lustre_http record speaks for every name it lists on the
+// releases it covers, and for none on the others: modem 2.0.0's record covers
+// 2.0.0 alone.
+pub fn the_modem_and_lustre_http_records_cover_their_releases_test() {
+  [
+    #("modem@2.0.0", [
+      #(#(2, 0, 0), True),
+      #(#(2, 0, 1), False),
+      #(#(2, 0, 2), False),
+    ]),
+    #("modem@2.1.0", [
+      #(#(2, 1, 0), True),
+      #(#(2, 1, 1), True),
+      #(#(2, 1, 2), True),
+      #(#(2, 1, 3), True),
+      #(#(2, 1, 4), False),
+    ]),
+    #("lustre_http@1.0.0", [
+      #(#(1, 0, 0), True),
+      #(#(1, 1, 0), True),
+      #(#(1, 1, 1), True),
+      #(#(1, 1, 2), False),
+    ]),
+  ]
+  |> list.each(fn(record) {
+    let #(name, rows) = record
+    let assert Ok(text) =
+      simplifile.read(support.catalog_directory() <> "/" <> name <> ".audit")
+    let assert Ok(file) = audit.parse(text)
+    let listed =
+      list.filter_map(file.entries, fn(entry) {
+        option.to_result(named(entry), Nil)
+      })
+      |> set.from_list
+    list.each(rows, fn(row) {
+      let #(version, covered) = row
+      let reviewed = audit.applicable(file, version).reviewed
+      #(name, version, reviewed == listed, set.is_empty(reviewed))
+      |> should.equal(#(name, version, covered, !covered))
+    })
+  })
+}
+
 fn answered_paths(catalog: types.GradedFile) -> set.Set(String) {
   list.fold(catalog.lines, set.new(), fn(acc, line) {
     case line {
