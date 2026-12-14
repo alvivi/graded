@@ -22,10 +22,10 @@ assume lustre.supervised : []
 assume lustre.is_browser : []
 
 // lustre — effectful runtime functions
-assume lustre.start(app: [a]) : [Process, Dom] where runs : [a]
-assume lustre.start_server_component(app: [a]) : [Process] where runs : [a]
-assume lustre.send(message: [message]) : [Process] where runs : [message]
-assume lustre.register : [Dom]
+assume lustre.start(app: [a], with: [s]) : [Process, Dom, Unknown] where runs : [a, s]
+assume lustre.start_server_component(app: [a], with: [s]) : [Process, Unknown] where runs : [a, s]
+assume lustre.send(runtime: [r], message: [m]) : [Process, Unknown] where runs : [r, m]
+assume lustre.register : [Dom, Unknown]
 assume lustre.is_registered : [Dom]
 assume lustre.factory : [Process]
 
@@ -64,7 +64,7 @@ assume lustre/effect.after_paint(effect: [effect]) : [effect([])] where carries 
 assume lustre/effect.before_paint(effect: [effect]) : [effect([])] where carries : [effect([])]
 assume lustre/effect.from(effect: [effect]) : [effect([])] where carries : [effect([])]
 assume lustre/effect.map(effect: [effect], f: [f]) : [f] where runs : [], relay : f(effect)
-assume lustre/effect.perform(effect: [effect]) : [] where runs : [effect]
+assume lustre/effect.perform(effect: [e]) : [Unknown] where runs : [e]
 assume lustre/element.map(element: [element], f: [f]) : [f] where runs : [], relay : f(element)
 assume lustre/element.memo(view: [view]) : [view] where runs : []
 assume lustre/element.to_document_string(el: [el]) : [] where runs : [el]
