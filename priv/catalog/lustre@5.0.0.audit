@@ -1,4 +1,4 @@
-// lustre, reviewed against the source of every release from 5.0.0 to 5.7.1.
+// lustre, reviewed against the source of every release from 5.0.0 to 5.8.0.
 // The element, attribute, event, effect and component builders only hold
 // what they are given. Starting or registering an application runs it, and
 // starting it runs its startup value; sending to a runtime runs the runtime
@@ -8,7 +8,7 @@
 // never handed, and read Unknown for it. What an application built by
 // application, simple or component carries is undescribed.
 
-covers 5.0.0 to 5.7.1
+covers 5.0.0 to 5.8.0
 container lustre/internals/mutable_map.MutableMap
 contract lustre.application(init: [init], update: [update], view: [view]) : [init, update, view] where runs : []
 contract lustre.component(init: [init], update: [update], view: [view]) : [init, update, view] where runs : []
@@ -453,7 +453,7 @@ covers 5.0.0 to 5.5.2
 container_result lustre/component.new
 container_result lustre/component.to_server_component_config
 
-covers 5.1.0 to 5.7.1
+covers 5.1.0 to 5.8.0
 container_result lustre/attribute.abbr
 container_result lustre/attribute.colspan
 container_result lustre/attribute.default_value
@@ -483,7 +483,7 @@ container_result lustre/dev/query.test_id
 container_result lustre/dev/query.text
 container_result lustre/dev/query.to_readable_string
 
-covers 5.2.0 to 5.7.1
+covers 5.2.0 to 5.8.0
 container_result lustre/dev/query.has
 contract lustre/dev/query.has(element: [element]) : [] where runs : [element]
 container_result lustre/dev/query.matches
@@ -491,7 +491,7 @@ contract lustre/dev/query.matches(element: [element]) : [] where runs : [element
 container_result lustre/event.advanced
 container_result lustre/event.handler
 
-covers 5.3.0 to 5.7.1
+covers 5.3.0 to 5.8.0
 container_result lustre/component.delegates_focus
 container_result lustre/component.on_context_change
 container_result lustre/component.parts
@@ -499,7 +499,7 @@ container_result lustre/effect.provide
 container_result lustre/element/svg.filter
 container_result lustre/element/svg.view
 
-covers 5.4.0 to 5.7.1
+covers 5.4.0 to 5.8.0
 container_result lustre/attribute.as_
 container_result lustre/attribute.blocking
 container_result lustre/attribute.default_checked
@@ -507,7 +507,7 @@ container_result lustre/attribute.default_selected
 container_result lustre/attribute.integrity
 container_result lustre/attribute.open
 
-covers 5.5.0 to 5.7.1
+covers 5.5.0 to 5.8.0
 container_result lustre.factory
 container_result lustre.named
 container_result lustre.supervised
@@ -546,14 +546,14 @@ container_result lustre/element/mathml.munder
 container_result lustre/element/mathml.munderover
 container_result lustre/element/mathml.semantics
 
-covers 5.6.0 to 5.7.1
+covers 5.6.0 to 5.8.0
 container_result lustre/component.on_adopt
 container_result lustre/component.on_connect
 container_result lustre/component.on_disconnect
 container_result lustre/component.prerender
 contract lustre/component.prerender(component: [component]) : [] where runs : [component]
 
-covers 5.7.0 to 5.7.1
+covers 5.7.0 to 5.8.0
 container_result lustre/attribute.closedby
 container_result lustre/attribute.command
 container_result lustre/attribute.commandfor
@@ -562,5 +562,185 @@ contract lustre/component.on_form_disabled(handler: [handler]) : [handler] where
 container_result lustre/effect.subscribe
 container_result lustre/effect.unsubscribe
 reviewed lustre/server_component.csrf_token
+
+covers 5.8.0
+container_result lustre/attribute.accumulate
+container_result lustre/attribute.additive
+container_result lustre/attribute.alignment_baseline
+container_result lustre/attribute.amplitude
+container_result lustre/attribute.attribute_name
+container_result lustre/attribute.attribute_type
+container_result lustre/attribute.azimuth
+container_result lustre/attribute.base_frequency
+container_result lustre/attribute.baseline_shift
+container_result lustre/attribute.begin
+container_result lustre/attribute.bias
+container_result lustre/attribute.by
+container_result lustre/attribute.calc_mode
+container_result lustre/attribute.cite
+container_result lustre/attribute.clip
+container_result lustre/attribute.clip_path
+container_result lustre/attribute.clip_path_units
+container_result lustre/attribute.clip_rule
+container_result lustre/attribute.color
+container_result lustre/attribute.color_interpolation
+container_result lustre/attribute.color_interpolation_filters
+container_result lustre/attribute.cursor
+container_result lustre/attribute.cx
+container_result lustre/attribute.cy
+container_result lustre/attribute.d
+container_result lustre/attribute.diffuse_constant
+container_result lustre/attribute.direction
+container_result lustre/attribute.display
+container_result lustre/attribute.divisor
+container_result lustre/attribute.dominant_baseline
+container_result lustre/attribute.dur
+container_result lustre/attribute.dx
+container_result lustre/attribute.dy
+container_result lustre/attribute.e
+container_result lustre/attribute.edge_mode
+container_result lustre/attribute.elevation
+container_result lustre/attribute.end
+container_result lustre/attribute.exponent
+container_result lustre/attribute.fill
+container_result lustre/attribute.fill_opacity
+container_result lustre/attribute.fill_rule
+container_result lustre/attribute.filter
+container_result lustre/attribute.filter_units
+container_result lustre/attribute.flood_color
+container_result lustre/attribute.flood_opacity
+container_result lustre/attribute.font_family
+container_result lustre/attribute.font_size
+container_result lustre/attribute.font_size_adjust
+container_result lustre/attribute.font_stretch
+container_result lustre/attribute.font_style
+container_result lustre/attribute.font_variant
+container_result lustre/attribute.font_weight
+container_result lustre/attribute.font_width
+container_result lustre/attribute.fr
+container_result lustre/attribute.from
+container_result lustre/attribute.fx
+container_result lustre/attribute.fy
+container_result lustre/attribute.glyph_orientation_horizontal
+container_result lustre/attribute.glyph_orientation_vertical
+container_result lustre/attribute.gradient_transform
+container_result lustre/attribute.gradient_units
+container_result lustre/attribute.image_rendering
+container_result lustre/attribute.in2
+container_result lustre/attribute.in_
+container_result lustre/attribute.intercept
+container_result lustre/attribute.k1
+container_result lustre/attribute.k2
+container_result lustre/attribute.k3
+container_result lustre/attribute.k4
+container_result lustre/attribute.kernel_matrix
+container_result lustre/attribute.kernel_unit_length
+container_result lustre/attribute.key_points
+container_result lustre/attribute.key_splines
+container_result lustre/attribute.key_times
+container_result lustre/attribute.length_adjust
+container_result lustre/attribute.letter_spacing
+container_result lustre/attribute.lighting_color
+container_result lustre/attribute.limiting_cone_angle
+container_result lustre/attribute.marker_end
+container_result lustre/attribute.marker_height
+container_result lustre/attribute.marker_mid
+container_result lustre/attribute.marker_start
+container_result lustre/attribute.marker_units
+container_result lustre/attribute.marker_width
+container_result lustre/attribute.mask
+container_result lustre/attribute.mask_content_units
+container_result lustre/attribute.mask_units
+container_result lustre/attribute.mode
+container_result lustre/attribute.num_octaves
+container_result lustre/attribute.offset
+container_result lustre/attribute.opacity
+container_result lustre/attribute.operator
+container_result lustre/attribute.order
+container_result lustre/attribute.orient
+container_result lustre/attribute.origin
+container_result lustre/attribute.overflow
+container_result lustre/attribute.paint_order
+container_result lustre/attribute.path
+container_result lustre/attribute.path_length
+container_result lustre/attribute.pattern_content_units
+container_result lustre/attribute.pattern_transform
+container_result lustre/attribute.pattern_units
+container_result lustre/attribute.pointer_events
+container_result lustre/attribute.points
+container_result lustre/attribute.points_at_x
+container_result lustre/attribute.points_at_y
+container_result lustre/attribute.points_at_z
+container_result lustre/attribute.preserve_alpha
+container_result lustre/attribute.preserve_aspect_ratio
+container_result lustre/attribute.primitive_units
+container_result lustre/attribute.r
+container_result lustre/attribute.radius
+container_result lustre/attribute.ref_x
+container_result lustre/attribute.ref_y
+container_result lustre/attribute.repeat_count
+container_result lustre/attribute.repeat_dur
+container_result lustre/attribute.required_extensions
+container_result lustre/attribute.required_features
+container_result lustre/attribute.restart
+container_result lustre/attribute.result
+container_result lustre/attribute.rotate
+container_result lustre/attribute.rx
+container_result lustre/attribute.ry
+container_result lustre/attribute.scale
+container_result lustre/attribute.seed
+container_result lustre/attribute.shape_rendering
+container_result lustre/attribute.side
+container_result lustre/attribute.slope
+container_result lustre/attribute.spacing
+container_result lustre/attribute.specular_constant
+container_result lustre/attribute.specular_exponent
+container_result lustre/attribute.spread_method
+container_result lustre/attribute.start_offset
+container_result lustre/attribute.std_deviation
+container_result lustre/attribute.stitch_tiles
+container_result lustre/attribute.stop_color
+container_result lustre/attribute.stop_opacity
+container_result lustre/attribute.stroke
+container_result lustre/attribute.stroke_dasharray
+container_result lustre/attribute.stroke_dashoffset
+container_result lustre/attribute.stroke_linecap
+container_result lustre/attribute.stroke_linejoin
+container_result lustre/attribute.stroke_miterlimit
+container_result lustre/attribute.stroke_opacity
+container_result lustre/attribute.stroke_width
+container_result lustre/attribute.surface_scale
+container_result lustre/attribute.system_language
+container_result lustre/attribute.table_values
+container_result lustre/attribute.target_x
+container_result lustre/attribute.target_y
+container_result lustre/attribute.text_anchor
+container_result lustre/attribute.text_decoration
+container_result lustre/attribute.text_length
+container_result lustre/attribute.text_overflow
+container_result lustre/attribute.text_rendering
+container_result lustre/attribute.to
+container_result lustre/attribute.transform
+container_result lustre/attribute.transform_origin
+container_result lustre/attribute.unicode_bidi
+container_result lustre/attribute.values
+container_result lustre/attribute.vector_effect
+container_result lustre/attribute.version
+container_result lustre/attribute.view_box
+container_result lustre/attribute.visibility
+container_result lustre/attribute.white_space
+container_result lustre/attribute.word_spacing
+container_result lustre/attribute.writing_mode
+container_result lustre/attribute.x
+container_result lustre/attribute.x1
+container_result lustre/attribute.x2
+container_result lustre/attribute.x_channel_selector
+container_result lustre/attribute.y
+container_result lustre/attribute.y1
+container_result lustre/attribute.y2
+container_result lustre/attribute.y_channel_selector
+container_result lustre/attribute.z
+container_result lustre/event.on_double_click
+reviewed lustre/server_component.provides
 
 unreviewed lustre.register : its parameters are discarded names, which a line cannot bind: it stays on the default, running its application

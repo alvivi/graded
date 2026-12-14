@@ -47,6 +47,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   calls a printing startup value reads `Stdout` where it started. A `check`
   that passed over one of these calls now fails unless its budget admits
   `Unknown` and names every label the arguments carry.
+- An app on lustre 5.8.0 reads what it reads on 5.7.1: the bundled catalog's
+  review of lustre covers 5.8.0, where it stopped at 5.7.1 and a newer
+  release read every line as written. A pure `view` built from `html.div`
+  read `[Unknown]` and reads `[]` again, so the README's
+  `check app.view : []` passes. Each name 5.8.0 adds, 176 attribute builders,
+  `event.on_double_click` and `server_component.provides`, holds only what it
+  is given.
 - A function a call returns, applied to arguments, binds each callback to
   the argument at its own position in the returned function's type, written
   or inferred. `producer.make()(True, loud)` over

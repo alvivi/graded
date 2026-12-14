@@ -1,6 +1,6 @@
 // The answers the bundled catalog's published contracts give, shape by shape:
-// a project that installs the standard library and lustre 5.7.1, whose catalog
-// files and audit records cover both.
+// a project that installs the standard library and lustre, at releases whose
+// catalog files and audit records cover both.
 
 import gleam/list
 import gleam/string
@@ -13,6 +13,43 @@ const lustre_effect =
 
 @external(erlang, \"lustre_effect\", \"from\")
 pub fn from(effect: fn(fn(message) -> Nil) -> Nil) -> Effect(message)
+"
+
+const lustre_attribute = "pub type Attribute(message)\n"
+
+const lustre_element =
+  "import lustre.{type Element}
+
+@external(erlang, \"lustre_element\", \"to_string\")
+pub fn to_string(element: Element(message)) -> String
+"
+
+const lustre_html =
+  "import lustre.{type Element}
+import lustre/attribute.{type Attribute}
+
+@external(erlang, \"lustre_element_html\", \"div\")
+pub fn div(
+  attrs: List(Attribute(message)),
+  children: List(Element(message)),
+) -> Element(message)
+
+@external(erlang, \"lustre_element_html\", \"text\")
+pub fn text(content: String) -> Element(message)
+"
+
+const lustre_event =
+  "import lustre/attribute.{type Attribute}
+
+@external(erlang, \"lustre_event\", \"on_double_click\")
+pub fn on_double_click(message: message) -> Attribute(message)
+"
+
+const lustre_server_component =
+  "import lustre/attribute.{type Attribute}
+
+@external(erlang, \"lustre_server_component\", \"provides\")
+pub fn provides(names: List(String)) -> Attribute(message)
 "
 
 const lustre_root =
@@ -47,6 +84,10 @@ import gleam/list
 import gleam/string
 import lustre
 import lustre/effect
+import lustre/element
+import lustre/element/html
+import lustre/event
+import lustre/server_component
 
 pub type Config {
   Config(on_item: fn(String) -> Nil)
@@ -198,41 +239,88 @@ pub fn built_field_relayed() -> Nil {
   let cfg = Config(on_item: io.println)
   list.each([\"x\"], cfg.on_item)
 }
+
+pub type Model {
+  Model(name: String)
+}
+
+pub fn readme_view(model: Model) -> lustre.Element(msg) {
+  html.div([], [html.text(model.name)])
+}
+
+pub fn provided_contexts() {
+  server_component.provides([\"x\"])
+}
+
+pub type Message {
+  Announce(run: fn() -> Nil)
+}
+
+pub fn double_click_built() {
+  event.on_double_click(Announce(loud))
+}
+
+pub fn double_click_rendered() -> String {
+  element.to_string(html.div([event.on_double_click(Announce(loud))], []))
+}
 "
 
 // The inferred lines of the fixture, its standard library installed at
-// `stdlib`.
-fn lines_on(stdlib: String) -> List(String) {
-  let root = fixture_on("build/acceptance_shapes_" <> stdlib, "", stdlib)
+// `stdlib` and lustre at `lustre`.
+fn lines_on(stdlib: String, lustre: String) -> List(String) {
+  let root =
+    fixture_on(
+      "build/acceptance_shapes_" <> stdlib <> "_" <> lustre,
+      "",
+      stdlib,
+      lustre,
+    )
   let assert Ok(lines) = graded.inferred_lines(root)
   support.cleanup(root)
   lines
 }
 
 fn fixture(directory: String, spec: String) -> String {
-  fixture_on(directory, spec, "1.0.5")
+  fixture_on(directory, spec, "1.0.5", "5.7.1")
 }
 
-fn fixture_on(directory: String, spec: String, stdlib: String) -> String {
+fn fixture_on(
+  directory: String,
+  spec: String,
+  stdlib: String,
+  lustre: String,
+) -> String {
   let root =
     support.write_fixture(directory, [
       #("app.graded", spec),
       #("gleam.toml", "name = \"app\"\nversion = \"1.0.0\"\n"),
       #("manifest.toml", "packages = [
   { name = \"gleam_stdlib\", version = \"" <> stdlib <> "\" },
-  { name = \"lustre\", version = \"5.7.1\" },
+  { name = \"lustre\", version = \"" <> lustre <> "\" },
 ]
 "),
       #(
         "build/packages/packages.toml",
-        "[packages]\ngleam_stdlib = \"" <> stdlib <> "\"\nlustre = \"5.7.1\"\n",
+        "[packages]\ngleam_stdlib = \""
+          <> stdlib
+          <> "\"\nlustre = \""
+          <> lustre
+          <> "\"\n",
       ),
       #(
         "build/packages/lustre/gleam.toml",
-        "name = \"lustre\"\nversion = \"5.7.1\"\n",
+        "name = \"lustre\"\nversion = \"" <> lustre <> "\"\n",
       ),
       #("build/packages/lustre/src/lustre.gleam", lustre_root),
       #("build/packages/lustre/src/lustre/effect.gleam", lustre_effect),
+      #("build/packages/lustre/src/lustre/attribute.gleam", lustre_attribute),
+      #("build/packages/lustre/src/lustre/element.gleam", lustre_element),
+      #("build/packages/lustre/src/lustre/element/html.gleam", lustre_html),
+      #("build/packages/lustre/src/lustre/event.gleam", lustre_event),
+      #(
+        "build/packages/lustre/src/lustre/server_component.gleam",
+        lustre_server_component,
+      ),
       #("src/app.gleam", app_source),
     ])
   support.install_stdlib(root)
@@ -265,13 +353,20 @@ fn answer(lines: List(String), function: String) -> String {
   effects
 }
 
-// Every standard-library release the record covers gives the same answers.
+// Every standard-library release the record covers gives the same answers,
+// and so does every lustre release it covers, the standard library pinned.
 pub fn catalogued_shapes_read_the_catalogs_answers_test() {
-  list.each(["1.0.5", "1.1.0", "1.2.0"], catalogued_shapes_on)
+  [
+    #("1.0.5", "5.7.1"),
+    #("1.1.0", "5.7.1"),
+    #("1.2.0", "5.7.1"),
+    #("1.0.5", "5.8.0"),
+  ]
+  |> list.each(fn(release) { catalogued_shapes_on(release.0, release.1) })
 }
 
-fn catalogued_shapes_on(stdlib: String) -> Nil {
-  let lines = lines_on(stdlib)
+fn catalogued_shapes_on(stdlib: String, lustre: String) -> Nil {
+  let lines = lines_on(stdlib, lustre)
   [
     #("inline_callback_effect", "[Stdout]"),
     #("named_callback_effect", "[Stdout]"),
@@ -296,20 +391,47 @@ fn catalogued_shapes_on(stdlib: String) -> Nil {
   ]
   |> list.each(fn(row) {
     let #(function, expected) = row
-    #(stdlib, function, answer(lines, function))
-    |> should.equal(#(stdlib, function, expected))
+    #(stdlib, lustre, function, answer(lines, function))
+    |> should.equal(#(stdlib, lustre, function, expected))
   })
 }
 
 // A standard-library release past the record reads its catalog lines as
 // written lines: a printer relayed through `list.each` is charged as run.
 pub fn a_standard_library_release_past_the_record_reads_as_written_test() {
-  let lines = lines_on("1.3.0")
+  let lines = lines_on("1.3.0", "5.7.1")
   #(
     answer(lines, "list_relayed_and_called"),
     answer(lines, "printer_relayed_and_called"),
   )
   |> should.equal(#("[Stdout, Unknown]", "[Stdout, Unknown]"))
+}
+
+// The README's `view` reads `[]` on every lustre release the record covers;
+// past it, the list arguments it hands the element builders may run.
+pub fn a_pure_view_reads_pure_on_each_lustre_release_reviewed_test() {
+  [#("5.7.1", "[]"), #("5.8.0", "[]"), #("5.9.0", "[Unknown]")]
+  |> list.each(fn(row) {
+    let #(lustre, _) = row
+    #(lustre, answer(lines_on("1.0.5", lustre), "readme_view"))
+    |> should.equal(row)
+  })
+}
+
+// Two builders lustre 5.8.0 adds: `provides` builds an attribute from
+// strings, and `on_double_click` holds its message, charged where the
+// attribute is rendered and not where it is built.
+pub fn the_builders_lustre_five_eight_adds_hold_what_they_are_given_test() {
+  let lines = lines_on("1.0.5", "5.8.0")
+  [
+    #("provided_contexts", "[]"),
+    #("double_click_built", "[]"),
+    #("double_click_rendered", "[Stdout]"),
+  ]
+  |> list.each(fn(row) {
+    let #(function, _) = row
+    #(function, answer(lines, function)) |> should.equal(row)
+  })
 }
 
 // The two untyped shapes are ones the type inference skips: `coverage` lists
