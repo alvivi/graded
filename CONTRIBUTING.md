@@ -85,6 +85,21 @@ to contribute.
 3. `gleam test` — [`test/release_test.gleam`](test/release_test.gleam)
    validates catalog entries and lints spec lines that match nothing.
 
+Before a release, list the packages whose newest stable hex release no audit
+record covers:
+
+```sh
+gleam run -m catalog_freshness   # one row per bundled package; asks hex.pm
+```
+
+Each row names the release and the `.audit` record beside the catalog file the
+loader selects for it, and says whether an entry of that record covers the
+release. An uncovered release reads every catalog line as written, so review
+it against its source and widen the record's `covers` lines, or file it. The
+command lives in
+[`test/catalog_freshness.gleam`](test/catalog_freshness.gleam) and needs
+`curl`; it exits non-zero when a row could not be read.
+
 ## Tests
 
 - gleeunit, one `*_test.gleam` per module under [`test/`](test/); public test
